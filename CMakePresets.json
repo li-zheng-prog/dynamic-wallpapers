@@ -1,0 +1,67 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "mingw-release",
+      "displayName": "MinGW-w64 Ninja Release (Self-Contained)",
+      "description": "Static self-contained Release build via MinGW-w64 + Ninja (zero external runtime DLLs).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "DW_BUILD_SETUP": "ON",
+        "DW_BUILD_PORTABLE": "ON",
+        "DW_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "MSVC x64 Ninja Release (Self-Contained /MT)",
+      "description": "Self-contained MSVC x64 Release build using static CRT (/MT) for zero VC++ Redist dependency.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "DW_BUILD_SETUP": "ON",
+        "DW_BUILD_PORTABLE": "ON",
+        "DW_BUILD_TESTS": "ON",
+        "DW_DAEMON_MSVC_MD": "OFF"
+      }
+    },
+    {
+      "name": "msvc-daemon-md",
+      "displayName": "MSVC x64 Ninja Release (Daemon /MD UCRT Slim)",
+      "description": "MSVC x64 Release build linking DynamicWallpapers.exe daemon with /MD for minimal binary footprint while keeping UI/Setup/Portable self-contained (/MT).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "DW_BUILD_SETUP": "ON",
+        "DW_BUILD_PORTABLE": "ON",
+        "DW_BUILD_TESTS": "ON",
+        "DW_DAEMON_MSVC_MD": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "mingw-release",
+      "configurePreset": "mingw-release"
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release"
+    },
+    {
+      "name": "msvc-daemon-md",
+      "configurePreset": "msvc-daemon-md"
+    }
+  ]
+}

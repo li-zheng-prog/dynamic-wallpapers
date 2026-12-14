@@ -1,13 +1,24 @@
 // ============================================================================
 // core.cpp - Core application logic.
 // ============================================================================
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000000
+#endif
 #include "core.h"
 #include "install_locale.h"
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
-#include <dwmapi.h>
+#include <cstring>
 #include <cwchar>
+#include <cwctype>
+#include <string_view>
 #include <algorithm>
 
 // Stable FOF_* ABI flags: 0x40=undo/recycle, 0x10=no confirmation, 0x04=silent, 0x400=no error UI.
@@ -23,10 +34,6 @@
 #endif
 #ifndef FOF_NOERRORUI
 #define FOF_NOERRORUI 0x0400
-#endif
-
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -81,13 +88,96 @@ static void MigrateLegacyAppData(const std::wstring& appdata, const std::wstring
     }
 }
 
+static std::wstring RoamingAppDataRoot() {
+    wchar_t buf[MAX_PATH * 2] = {0};
+    const DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) return std::wstring(buf, n);
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf)) && buf[0])
+        return buf;
+    return {};
+}
+
+static void EnsureDir(const std::wstring& dir);
+
+static std::wstring NormalizeDirPath(std::wstring p) {
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    if (p.empty()) return {};
+    wchar_t full[MAX_PATH * 4] = {};
+    DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 4, full, nullptr);
+    if (n > 0 && n < MAX_PATH * 4) {
+        std::wstring out(full, n);
+        while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) out.pop_back();
+        return out;
+    }
+    return p;
+}
+
+std::wstring ResolvePortableDataDirForExeDir(const std::wstring& exeDir) {
+    wchar_t envBuf[MAX_PATH * 2] = {};
+    const DWORD envLen = GetEnvironmentVariableW(L"DW_PORTABLE_DIR", envBuf, MAX_PATH * 2);
+    if (envLen > 0 && envLen < MAX_PATH * 2) {
+        std::wstring envPath(envBuf, envLen);
+        while (!envPath.empty() && (envPath.front() == L' ' || envPath.front() == L'\t' || envPath.front() == L'"'))
+            envPath.erase(envPath.begin());
+        while (!envPath.empty() && (envPath.back() == L' ' || envPath.back() == L'\t' || envPath.back() == L'"'))
+            envPath.pop_back();
+        if (!envPath.empty()) return NormalizeDirPath(envPath);
+    }
+
+    if (exeDir.empty()) return {};
+    const std::wstring marker = JoinPath(exeDir, L"portable.mode");
+    if (!FileExists(marker)) return {};
+
+    HANDLE h = CreateFileW(marker.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return NormalizeDirPath(exeDir);
+
+    char raw[1024] = {};
+    DWORD rd = 0;
+    ReadFile(h, raw, sizeof(raw) - 1, &rd, nullptr);
+    CloseHandle(h);
+
+    const char* p = raw;
+    size_t len = rd;
+    if (len >= 3 && static_cast<unsigned char>(p[0]) == 0xEF &&
+        static_cast<unsigned char>(p[1]) == 0xBB && static_cast<unsigned char>(p[2]) == 0xBF) {
+        p += 3;
+        len -= 3;
+    }
+    while (len > 0 && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { ++p; --len; }
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) --len;
+    if (len == 0) return NormalizeDirPath(exeDir);
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, p, static_cast<int>(len), nullptr, 0);
+    if (wlen <= 0) return NormalizeDirPath(exeDir);
+    std::wstring rel(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, p, static_cast<int>(len), rel.data(), wlen);
+
+    const bool isAbs = (rel.size() >= 2 && rel[1] == L':') ||
+                       (rel.size() >= 2 && rel[0] == L'\\' && rel[1] == L'\\');
+    return NormalizeDirPath(isAbs ? rel : JoinPath(exeDir, rel));
+}
+
+std::wstring PortableDataDir() {
+    return ResolvePortableDataDirForExeDir(ExeDir());
+}
+
+bool IsPortableMode() {
+    return !PortableDataDir().empty();
+}
+
 std::wstring AppDataDir() {
+    const std::wstring portable = PortableDataDir();
+    if (!portable.empty()) {
+        EnsureDir(portable);
+        return portable;
+    }
     static const std::wstring dir = [] {
-        wchar_t buf[MAX_PATH * 2] = {0};
-        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf)))
-            return std::wstring();
-        std::wstring d = JoinPath(buf, kAppName);
-        MigrateLegacyAppData(buf, d);
+        const std::wstring root = RoamingAppDataRoot();
+        if (root.empty()) return std::wstring();
+        std::wstring d = JoinPath(root, kAppName);
+        MigrateLegacyAppData(root, d);
         CreateDirectoryW(d.c_str(), nullptr);
         return d;
     }();
@@ -95,20 +185,55 @@ std::wstring AppDataDir() {
 }
 
 std::wstring ConfigPath() {
-    static const std::wstring path = JoinPath(AppDataDir(), L"config.ini");
-    return path;
+    const std::wstring ad = AppDataDir();
+    return ad.empty() ? std::wstring() : JoinPath(ad, L"config.ini");
 }
 
-// Theme search order: 1) themes beside the executable (bundled and user-added themes).
-// 2) %APPDATA%\Dynamic Wallpapers\themes (user directory).
-// 3) %APPDATA%\TimeWall\themes (fallback if migration fails).
+DeploymentPathAdvice EvaluateDeploymentPath(const std::wstring& dir) {
+    DeploymentPathAdvice adv;
+    wchar_t sysDrive[16] = {};
+    DWORD n = GetEnvironmentVariableW(L"SystemDrive", sysDrive, 16);
+    if (n >= 2 && sysDrive[1] == L':') {
+        adv.systemDrive.assign(sysDrive, 2);
+    } else {
+        adv.systemDrive = L"C:";
+    }
+
+    for (wchar_t ch : dir) {
+        if (static_cast<unsigned int>(ch) >= 128u) {
+            adv.pureAscii = false;
+            break;
+        }
+    }
+    if (dir.size() >= 2 && dir[1] == L':') {
+        adv.onSystemDrive = (std::towupper(dir[0]) == std::towupper(adv.systemDrive[0]));
+    } else if (!dir.empty()) {
+        adv.onSystemDrive = false;
+    }
+    adv.recommended = adv.onSystemDrive && adv.pureAscii;
+    return adv;
+}
+
+// Theme search order:
+// - Portable mode: themes beside executable and <PortableDataDir>\themes only (zero AppData access).
+// - Installed mode: themes beside executable, legacy TimeWall\themes fallback, and %APPDATA%\Dynamic Wallpapers\themes.
 std::vector<std::wstring> ThemeDirs() {
     std::vector<std::wstring> dirs;
+    const std::wstring portable = PortableDataDir();
+    if (!portable.empty()) {
+        std::wstring pThemes = JoinPath(portable, L"themes");
+        dirs.push_back(pThemes);
+        std::wstring exeThemes = JoinPath(ExeDir(), L"themes");
+        if (_wcsicmp(exeThemes.c_str(), pThemes.c_str()) != 0) {
+            dirs.push_back(exeThemes);
+        }
+        return dirs;
+    }
     dirs.push_back(JoinPath(ExeDir(), L"themes"));
     std::wstring user = JoinPath(AppDataDir(), L"themes");
-    wchar_t buf[MAX_PATH * 2] = {0};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) {
-        std::wstring legacy = JoinPath(JoinPath(buf, kLegacyName), L"themes");
+    const std::wstring root = RoamingAppDataRoot();
+    if (!root.empty()) {
+        std::wstring legacy = JoinPath(JoinPath(root, kLegacyName), L"themes");
         if (std::find(dirs.begin(), dirs.end(), legacy) == dirs.end()) dirs.push_back(legacy);
     }
     if (std::find(dirs.begin(), dirs.end(), user) == dirs.end()) dirs.push_back(user);
@@ -116,77 +241,325 @@ std::vector<std::wstring> ThemeDirs() {
 }
 
 // ---------------------------------------------------------------------------
-// INI settings; the Windows API handles UTF-16.
+// Fast single-ReadFile INI engine (supports UTF-16 LE/BE BOM, UTF-8, ANSI).
 // ---------------------------------------------------------------------------
-static std::wstring ReadIniRaw(const wchar_t* section, const wchar_t* key) {
-    wchar_t buf[2048] = {0};
-    GetPrivateProfileStringW(section, key, L"", buf, ARRAYSIZE(buf), ConfigPath().c_str());
-    return buf;
+static void EnsureDir(const std::wstring& dir);
+static bool DirExists(const std::wstring& p);
+
+static std::wstring TrimIniWhitespace(std::wstring_view sv) {
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == L' ' || sv[start] == L'\t')) ++start;
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1] == L' ' || sv[end - 1] == L'\t')) --end;
+    return std::wstring(sv.substr(start, end - start));
 }
 
-// Fall back to the legacy [TimeWall] section when the current section is absent.
-// SaveConfig writes the current section and removes the legacy one.
-static int GetInt(const wchar_t* key, int def) {
-    std::wstring s = ReadIniRaw(kIniSection, key);
-    if (s.empty()) s = ReadIniRaw(kLegacyIniSection, key);
-    return s.empty() ? def : _wtoi(s.c_str());
-}
-static std::wstring GetStr(const wchar_t* key, const std::wstring& def) {
-    std::wstring s = ReadIniRaw(kIniSection, key);
-    if (s.empty()) s = ReadIniRaw(kLegacyIniSection, key);
-    return s.empty() ? def : s;
-}
-static void PutInt(const wchar_t* key, int v) {
-    wchar_t buf[32];
-    swprintf(buf, 32, L"%d", v);
-    WritePrivateProfileStringW(kIniSection, key, buf, ConfigPath().c_str());
-}
-static void PutStr(const wchar_t* key, const std::wstring& v) {
-    WritePrivateProfileStringW(kIniSection, key, v.c_str(), ConfigPath().c_str());
+static std::wstring StripIniQuotes(std::wstring val) {
+    if (val.size() >= 2 &&
+        ((val.front() == L'"' && val.back() == L'"') ||
+         (val.front() == L'\'' && val.back() == L'\''))) {
+        val = val.substr(1, val.size() - 2);
+    }
+    return val;
 }
 
-Config LoadConfig() {
+static std::wstring SanitizeIniValue(std::wstring val) {
+    val.erase(std::remove_if(val.begin(), val.end(), [](wchar_t ch) {
+        return ch == L'\r' || ch == L'\n';
+    }), val.end());
+    return val;
+}
+
+static std::wstring DecodeIniBytes(const unsigned char* data, size_t size) {
+    if (!data || size == 0) return {};
+
+    // 1. UTF-16 LE BOM (0xFF 0xFE)
+    if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
+        const size_t count = (size - 2) / sizeof(wchar_t);
+        std::wstring out(count, L'\0');
+        if (count > 0) std::memcpy(out.data(), data + 2, count * sizeof(wchar_t));
+        return out;
+    }
+
+    // 2. UTF-16 BE BOM (0xFE 0xFF)
+    if (size >= 2 && data[0] == 0xFE && data[1] == 0xFF) {
+        const size_t count = (size - 2) / 2;
+        std::wstring out(count, L'\0');
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = static_cast<wchar_t>((static_cast<unsigned int>(data[2 + i * 2]) << 8) |
+                                          static_cast<unsigned int>(data[2 + i * 2 + 1]));
+        }
+        return out;
+    }
+
+    const char* textPtr = reinterpret_cast<const char*>(data);
+    size_t textBytes = size;
+    bool hasUtf8Bom = false;
+    if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
+        hasUtf8Bom = true;
+        textPtr += 3;
+        textBytes -= 3;
+    }
+    if (textBytes == 0) return {};
+
+    const int byteCount = static_cast<int>(textBytes);
+    if (hasUtf8Bom) {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, textPtr, byteCount, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring out(static_cast<size_t>(wlen), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, textPtr, byteCount, out.data(), wlen);
+            return out;
+        }
+    } else {
+        // Prefer strict UTF-8 without BOM; fall back to system ANSI code page if invalid UTF-8.
+        int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, textPtr, byteCount, nullptr, 0);
+        UINT cp = CP_UTF8;
+        DWORD flags = MB_ERR_INVALID_CHARS;
+        if (wlen <= 0) {
+            cp = CP_ACP;
+            flags = 0;
+            wlen = MultiByteToWideChar(CP_ACP, 0, textPtr, byteCount, nullptr, 0);
+        }
+        if (wlen > 0) {
+            std::wstring out(static_cast<size_t>(wlen), L'\0');
+            MultiByteToWideChar(cp, flags, textPtr, byteCount, out.data(), wlen);
+            return out;
+        }
+    }
+    return {};
+}
+
+using IniKeyValueList = std::vector<std::pair<std::wstring, std::wstring>>;
+
+static void SetIniPair(IniKeyValueList& list, const std::wstring& key, const std::wstring& val) {
+    for (auto& kv : list) {
+        if (_wcsicmp(kv.first.c_str(), key.c_str()) == 0) {
+            kv.second = val;
+            return;
+        }
+    }
+    list.emplace_back(key, val);
+}
+
+static const std::wstring* FindIniValue(const IniKeyValueList& list, const wchar_t* key) {
+    for (const auto& kv : list) {
+        if (_wcsicmp(kv.first.c_str(), key) == 0) return &kv.second;
+    }
+    return nullptr;
+}
+
+static void ParseIniSections(const std::wstring& text, IniKeyValueList& primary, IniKeyValueList& legacy) {
+    enum class Sec { None, Primary, Legacy, Other };
+    Sec current = Sec::None;
+
+    size_t pos = 0;
+    const size_t n = text.size();
+    while (pos < n) {
+        size_t eol = pos;
+        while (eol < n && text[eol] != L'\r' && text[eol] != L'\n') ++eol;
+
+        std::wstring_view rawLine(text.data() + pos, eol - pos);
+        if (!rawLine.empty() && rawLine.front() == 0xFEFF) rawLine.remove_prefix(1);
+
+        std::wstring line = TrimIniWhitespace(rawLine);
+        if (!line.empty() && line.front() != L';' && line.front() != L'#') {
+            if (line.front() == L'[') {
+                const size_t close = line.find(L']');
+                if (close != std::wstring::npos) {
+                    const std::wstring sec = TrimIniWhitespace(std::wstring_view(line.data() + 1, close - 1));
+                    if (_wcsicmp(sec.c_str(), kIniSection) == 0) current = Sec::Primary;
+                    else if (_wcsicmp(sec.c_str(), kLegacyIniSection) == 0) current = Sec::Legacy;
+                    else current = Sec::Other;
+                }
+            } else if (current == Sec::Primary || current == Sec::Legacy) {
+                const size_t eq = line.find(L'=');
+                if (eq != std::wstring::npos) {
+                    std::wstring key = TrimIniWhitespace(std::wstring_view(line.data(), eq));
+                    if (!key.empty()) {
+                        std::wstring val = StripIniQuotes(
+                            TrimIniWhitespace(std::wstring_view(line.data() + eq + 1, line.size() - eq - 1)));
+                        SetIniPair(current == Sec::Primary ? primary : legacy, key, val);
+                    }
+                }
+            }
+        }
+
+        pos = eol;
+        if (pos < n && text[pos] == L'\r') ++pos;
+        if (pos < n && text[pos] == L'\n') ++pos;
+    }
+}
+
+Config LoadConfigFromFile(const std::wstring& path) {
     Config c;
-    c.theme        = GetStr(L"Theme", L"");
-    c.noTheme      = GetInt(L"NoTheme", 0) != 0;
-    c.dayStart     = GetInt(L"DayStart", 6 * 60);
-    c.nightStart   = GetInt(L"NightStart", 18 * 60);
-    c.autoSwitch   = GetInt(L"AutoSwitch", 1) != 0;
-    c.switchMode   = GetInt(L"SwitchMode", 0);
-    if (c.switchMode < 0 || c.switchMode > 1) c.switchMode = 0;
-    c.startOnBoot  = GetInt(L"StartOnBoot", 0) != 0;
-    c.minimizeToTray = GetInt(L"MinimizeToTray", 1) != 0;
-    c.wallpaperStyle = GetInt(L"WallpaperStyle", 4);
-    c.appearance   = GetInt(L"Appearance", 0);
-    if (c.appearance < 0 || c.appearance > 2) c.appearance = 0;
-    c.language = ParseAppLanguage(GetStr(L"Language", L"system"));
-    c.chineseFont = DecodeFontPreference(GetStr(L"ChineseFont", L""));
-    c.englishFont = DecodeFontPreference(GetStr(L"EnglishFont", L""));
-    // Keep times distinct and within 0..1439 minutes.
-    auto clamp = [](int v) { return v < 0 ? 0 : (v > 1439 ? 1439 : v); };
-    c.dayStart = clamp(c.dayStart);
-    c.nightStart = clamp(c.nightStart);
+    if (!path.empty()) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER li{};
+            constexpr LONGLONG kMaxIniBytes = 4LL * 1024 * 1024;
+            if (GetFileSizeEx(h, &li) && li.QuadPart > 0 && li.QuadPart <= kMaxIniBytes) {
+                const DWORD sz = static_cast<DWORD>(li.QuadPart);
+                std::vector<unsigned char> bytes(sz);
+                DWORD read = 0;
+                if (ReadFile(h, bytes.data(), sz, &read, nullptr) && read > 0) {
+                    const std::wstring text = DecodeIniBytes(bytes.data(), read);
+                    IniKeyValueList primary, legacy;
+                    ParseIniSections(text, primary, legacy);
+
+                    auto getStr = [&](const wchar_t* key, const std::wstring& def) -> std::wstring {
+                        if (const std::wstring* v = FindIniValue(primary, key); v && !v->empty())
+                            return *v;
+                        if (const std::wstring* v = FindIniValue(legacy, key); v && !v->empty())
+                            return *v;
+                        return def;
+                    };
+                    auto getInt = [&](const wchar_t* key, int def) -> int {
+                        const std::wstring s = getStr(key, L"");
+                        return s.empty() ? def : _wtoi(s.c_str());
+                    };
+
+                    c.theme            = getStr(L"Theme", L"");
+                    c.noTheme          = getInt(L"NoTheme", 0) != 0;
+                    c.dayStart         = getInt(L"DayStart", 6 * 60);
+                    c.nightStart       = getInt(L"NightStart", 18 * 60);
+                    c.autoSwitch       = getInt(L"AutoSwitch", 1) != 0;
+                    c.switchMode       = getInt(L"SwitchMode", 0);
+                    c.startOnBoot      = getInt(L"StartOnBoot", 0) != 0;
+                    c.minimizeToTray   = getInt(L"MinimizeToTray", 1) != 0;
+                    c.wallpaperStyle   = getInt(L"WallpaperStyle", 4);
+                    c.appearance       = getInt(L"Appearance", 0);
+                    c.backdropMode     = getInt(L"BackdropMode", 2);
+                    c.language         = ParseAppLanguage(getStr(L"Language", L"system"));
+                    c.chineseFont      = DecodeFontPreference(getStr(L"ChineseFont", L""));
+                    c.englishFont      = DecodeFontPreference(getStr(L"EnglishFont", L""));
+                    c.accentIndex      = getInt(L"AccentIndex", 0);
+                    c.railPosition     = getInt(L"RailPosition", 2);
+                    c.cachedThemeName  = getStr(L"CachedThemeName", L"");
+                    c.cachedDayImage   = getStr(L"CachedDayImage", L"");
+                    c.cachedNightImage = getStr(L"CachedNightImage", L"");
+                    c.bootTrace        = getInt(L"BootTrace", 0) != 0;
+                    c.zeroResident     = getInt(L"ZeroResident", 0) != 0;
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+
+    auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    c.dayStart = clamp(c.dayStart, 0, 1439);
+    c.nightStart = clamp(c.nightStart, 0, 1439);
     if (c.dayStart == c.nightStart) c.nightStart = (c.dayStart + 720) % 1440;
+    if (c.switchMode < 0 || c.switchMode > 1) c.switchMode = 0;
     if (c.wallpaperStyle < 0 || c.wallpaperStyle > 5) c.wallpaperStyle = 4;
+    if (c.appearance < 0 || c.appearance > 2) c.appearance = 0;
+    if (c.backdropMode < 0 || c.backdropMode > 2) c.backdropMode = 2;
+    if (c.accentIndex < 0 || c.accentIndex > 6) c.accentIndex = 0;
+    if (c.railPosition < 0 || c.railPosition > 2) c.railPosition = 2;
     return c;
 }
 
+Config LoadConfig() {
+    return LoadConfigFromFile(ConfigPath());
+}
+
+static bool WriteAllBytes(HANDLE h, const void* data, DWORD totalBytes) {
+    const auto* ptr = static_cast<const unsigned char*>(data);
+    DWORD writtenTotal = 0;
+    while (writtenTotal < totalBytes) {
+        DWORD chunk = 0;
+        if (!WriteFile(h, ptr + writtenTotal, totalBytes - writtenTotal, &chunk, nullptr) || chunk == 0)
+            return false;
+        writtenTotal += chunk;
+    }
+    return true;
+}
+
+bool SaveConfigToFile(const Config& c, const std::wstring& path) {
+    if (path.empty()) return false;
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        EnsureDir(path.substr(0, slash));
+    }
+
+    std::wstring out;
+    out.reserve(1024);
+    auto appendStr = [&](const wchar_t* key, const std::wstring& val) {
+        out += key;
+        out += L'=';
+        out += SanitizeIniValue(val);
+        out += L"\r\n";
+    };
+    auto appendInt = [&](const wchar_t* key, int val) {
+        wchar_t buf[32];
+        swprintf(buf, 32, L"%d", val);
+        out += key;
+        out += L'=';
+        out += buf;
+        out += L"\r\n";
+    };
+
+    out += L'[';
+    out += kIniSection;
+    out += L"]\r\n";
+    appendStr(L"Theme", c.theme);
+    appendInt(L"NoTheme", c.noTheme ? 1 : 0);
+    appendInt(L"DayStart", c.dayStart);
+    appendInt(L"NightStart", c.nightStart);
+    appendInt(L"AutoSwitch", c.autoSwitch ? 1 : 0);
+    appendInt(L"SwitchMode", c.switchMode);
+    appendInt(L"StartOnBoot", c.startOnBoot ? 1 : 0);
+    appendInt(L"MinimizeToTray", c.minimizeToTray ? 1 : 0);
+    appendInt(L"WallpaperStyle", c.wallpaperStyle);
+    appendInt(L"Appearance", c.appearance);
+    appendInt(L"BackdropMode", c.backdropMode);
+    appendStr(L"Language", AppLanguageTag(c.language));
+    appendStr(L"ChineseFont", EncodeFontPreference(c.chineseFont));
+    appendStr(L"EnglishFont", EncodeFontPreference(c.englishFont));
+    appendInt(L"AccentIndex", c.accentIndex);
+    appendInt(L"RailPosition", c.railPosition);
+    appendStr(L"CachedThemeName", c.cachedThemeName);
+    appendStr(L"CachedDayImage", c.cachedDayImage);
+    appendStr(L"CachedNightImage", c.cachedNightImage);
+    appendInt(L"BootTrace", c.bootTrace ? 1 : 0);
+    appendInt(L"ZeroResident", c.zeroResident ? 1 : 0);
+
+    // Atomic write with UTF-16 LE BOM + FlushFileBuffers + MoveFileExW.
+    const std::wstring tmpPath = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
+                                 L"." + std::to_wstring(GetTickCount64());
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    const unsigned char bom[2] = {0xFF, 0xFE};
+    bool ok = WriteAllBytes(h, bom, sizeof(bom));
+    if (ok && !out.empty()) {
+        ok = WriteAllBytes(h, out.data(), static_cast<DWORD>(out.size() * sizeof(wchar_t)));
+    }
+    if (ok) ok = FlushFileBuffers(h) != FALSE;
+    CloseHandle(h);
+
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (MoveFileExW(tmpPath.c_str(), path.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        if (attempt < 3) Sleep(5);
+    }
+
+    DeleteFileW(tmpPath.c_str());
+    return false;
+}
+
 void SaveConfig(const Config& c) {
-    PutStr(L"Theme", c.theme);
-    PutInt(L"NoTheme", c.noTheme ? 1 : 0);
-    PutInt(L"DayStart", c.dayStart);
-    PutInt(L"NightStart", c.nightStart);
-    PutInt(L"AutoSwitch", c.autoSwitch ? 1 : 0);
-    PutInt(L"SwitchMode", c.switchMode);
-    PutInt(L"StartOnBoot", c.startOnBoot ? 1 : 0);
-    PutInt(L"MinimizeToTray", c.minimizeToTray ? 1 : 0);
-    PutInt(L"WallpaperStyle", c.wallpaperStyle);
-    PutInt(L"Appearance", c.appearance);
-    PutStr(L"Language", AppLanguageTag(c.language));
-    PutStr(L"ChineseFont", EncodeFontPreference(c.chineseFont));
-    PutStr(L"EnglishFont", EncodeFontPreference(c.englishFont));
-    // Remove [TimeWall] after writing all values to the current section.
-    WritePrivateProfileStringW(kLegacyIniSection, nullptr, nullptr, ConfigPath().c_str());
+    SaveConfigToFile(c, ConfigPath());
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +745,77 @@ const ThemeInfo* FindTheme(const std::vector<ThemeInfo>& list, const std::wstrin
     return nullptr;
 }
 
+void UpdateThemeCache(Config& cfg, const ThemeInfo& theme) {
+    cfg.cachedThemeName = theme.name;
+    cfg.cachedDayImage = theme.dayImage;
+    cfg.cachedNightImage = theme.nightImage;
+}
+
+void ClearThemeCache(Config& cfg) {
+    cfg.cachedThemeName.clear();
+    cfg.cachedDayImage.clear();
+    cfg.cachedNightImage.clear();
+}
+
+bool ResolveFastThemePair(const Config& cfg, const std::vector<std::wstring>& themeRoots,
+                          std::wstring& dayImg, std::wstring& nightImg) {
+    dayImg.clear();
+    nightImg.clear();
+    if (cfg.noTheme || cfg.theme.empty()) return false;
+
+    // 1. Hot cache hit: 0 directory enumerations and 0 theme.json reads.
+    if (cfg.cachedThemeName == cfg.theme &&
+        !cfg.cachedDayImage.empty() && !cfg.cachedNightImage.empty() &&
+        FileExists(cfg.cachedDayImage) && FileExists(cfg.cachedNightImage)) {
+        dayImg = cfg.cachedDayImage;
+        nightImg = cfg.cachedNightImage;
+        return true;
+    }
+
+    // 2. Direct single-folder probe when folder name matches theme name.
+    for (const auto& dir : themeRoots) {
+        const std::wstring candidate = JoinPath(dir, cfg.theme);
+        if (!DirExists(candidate)) continue;
+        ThemeInfo t;
+        if (LoadTheme(candidate, cfg.theme, t) && t.valid() && t.name == cfg.theme) {
+            dayImg = std::move(t.dayImage);
+            nightImg = std::move(t.nightImage);
+            return true;
+        }
+    }
+
+    // 3. Fallback root scan (covers themes whose displayName differs from folder name).
+    std::vector<std::wstring> seenNames;
+    for (const auto& dir : themeRoots) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(JoinPath(dir, L"*.*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            std::wstring folderName = fd.cFileName;
+            if (folderName == L"." || folderName == L"..") continue;
+            ThemeInfo t;
+            if (LoadTheme(JoinPath(dir, folderName), folderName, t) && t.valid()) {
+                if (std::find(seenNames.begin(), seenNames.end(), t.name) != seenNames.end())
+                    continue;
+                seenNames.push_back(t.name);
+                if (t.name == cfg.theme) {
+                    dayImg = std::move(t.dayImage);
+                    nightImg = std::move(t.nightImage);
+                    FindClose(h);
+                    return true;
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return false;
+}
+
+bool ResolveFastThemePair(const Config& cfg, std::wstring& dayImg, std::wstring& nightImg) {
+    return ResolveFastThemePair(cfg, ThemeDirs(), dayImg, nightImg);
+}
+
 // ---------------------------------------------------------------------------
 // User themes (Add theme).
 // ---------------------------------------------------------------------------
@@ -391,6 +835,11 @@ static bool DirWritable(const std::wstring& dir) {
 // If this location is not writable (for example, Program Files), fall back to
 // %APPDATA%\Dynamic Wallpapers\themes.
 std::wstring UserThemeDir() {
+    if (IsPortableMode()) {
+        std::wstring app = JoinPath(AppDataDir(), L"themes");
+        EnsureDir(app);
+        return app;
+    }
     std::wstring prog = JoinPath(ExeDir(), L"themes");
     if (DirWritable(prog)) return prog;
     std::wstring app = JoinPath(AppDataDir(), L"themes");
@@ -732,25 +1181,42 @@ bool ReadWallpaperSnapshot(std::vector<std::pair<std::wstring, std::wstring>>& s
     return true;
 }
 
+static void EnsureWorkerWOnceAsync(HWND progman) {
+    if (!progman) return;
+    static PVOID volatile s_workerWProgman = nullptr;
+    if (InterlockedCompareExchangePointer(&s_workerWProgman, nullptr, nullptr) ==
+        reinterpret_cast<PVOID>(progman)) {
+        return;
+    }
+    if (SendNotifyMessageW(progman, 0x052C, 0, 0) != FALSE) {
+        InterlockedExchangePointer(&s_workerWProgman, reinterpret_cast<PVOID>(progman));
+    }
+}
+
 bool ApplyWallpaper(const std::wstring& image, int style) {
+    // Follow Windows Personalization wallpaper fit/position setting instead of overwriting it.
+    (void)style;
     if (image.empty() || !FileExists(image)) return false;
 
-    // Notify Explorer to enable wallpaper cross-fades, following WinDynamicDesktop.
-    if (HWND progman = FindWindowW(L"Progman", nullptr)) {
-        DWORD_PTR res = 0;
-        SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &res);
-    }
+    const HWND progman = FindWindowW(L"Progman", nullptr);
+    const HWND trayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const bool shellReady = (progman != nullptr && trayWnd != nullptr);
+
+    // Notify Explorer to enable wallpaper cross-fades once per Explorer Progman handle,
+    // using asynchronous SendNotifyMessageW so hot switches never stall on Progman.
+    EnsureWorkerWOnceAsync(progman);
 
     bool ok = false;
     IDesktopWallpaper* dw = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
                                    IID_IDesktopWallpaper, (void**)&dw))) {
-        dw->SetPosition((DESKTOP_WALLPAPER_POSITION)style);
         ok = SUCCEEDED(dw->SetWallpaper(nullptr, image.c_str()));
         dw->Release();
     }
-    if (!ok) {
+    if (!ok && shellReady) {
         // Legacy API fallback also updates the registry and broadcasts the change.
+        // Only fall back when Explorer desktop windows are confirmed ready so cold-logon
+        // retries wait for IDesktopWallpaper instead of failing prematurely.
         ok = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)image.c_str(),
                                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
     }
@@ -815,10 +1281,4 @@ void NotifyExistingInstance(int msg) {
         PostMessageW(h, msg, 0, 0);
     else if (HWND h2 = FindWindowW(L"TimeWallMainWindow", nullptr))
         PostMessageW(h2, msg, 0, 0);
-}
-
-// ---------------------------------------------------------------------------
-void SetDarkModeAttribute(HWND hwnd, bool dark) {
-    BOOL v = dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v, sizeof(v));
 }

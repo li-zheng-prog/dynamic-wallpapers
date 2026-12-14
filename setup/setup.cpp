@@ -11,6 +11,7 @@
 // ============================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <windowsx.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -21,16 +22,19 @@
 #include <cmath>
 #include <string>
 #include <vector>
-#include <sstream>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include "autostart.h"
+#include "core.h"
 #include "gfx.h"
 #include "ui.h"
+#include "ipc.h"
 #include "resource.h"
 #include "version.h"
 #include "install_locale.h"
 #include "shell_identity.h"
+#include "setup_logic.h"
 
 void RenderFrame();   // Forward declaration for repainting during installation.
 
@@ -38,19 +42,23 @@ void RenderFrame();   // Forward declaration for repainting during installation.
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
 
-static const wchar_t* kWindowClass = L"DynamicWallpapersSetupWindow";
+static constexpr wchar_t kWindowClass[] = L"DynamicWallpapersSetupWindow";
 static const float kWinW = 700.0f;
 static const float kWinH = 560.0f;
 static constexpr float kLanguageW = 524.0f, kLanguageH = 242.0f;
 static const float kPadX = 28.0f;
-static const wchar_t* kAppDisplay = L"Dynamic Wallpapers";      // Display name for titles, shortcuts, and the uninstall entry.
-static const wchar_t* kAppExe     = L"DynamicWallpapers.exe";   // Installed executable filename.
+static const wchar_t* const kAppDisplay    = dw::setup::kAppDisplay;      // Display name for titles, shortcuts, and the uninstall entry.
+static const wchar_t* const kAppExe        = dw::setup::kAppExe;          // Installed daemon executable filename.
+static const wchar_t* const kUiExe         = dw::setup::kUiExe;           // Installed UI executable filename.
 static const wchar_t* kLegacyDisplay = L"\u58c1\u7eb8\u968f\u65f6\u95f4\u53d8\u5316";        // Exact legacy display/shortcut name, retained only for migration.
 static const wchar_t* kLegacyAppName  = L"TimeWall";            // Legacy installation directory, uninstall entry, and startup entry name.
 static const wchar_t* kVersion = TEXT(DW_VERSION_TEXT);
 
 #define RES_MANIFEST 2000
 #define WM_APP_QUIT   (WM_APP + 3)
+
+using PayloadItem = dw::setup::PayloadItem;
+using ThemeGroup = dw::setup::ThemeGroup;
 
 enum CtrlId {
     CID_NONE = -1,
@@ -64,21 +72,6 @@ enum CtrlId {
 };
 
 enum Page { PAGE_LANGUAGE, PAGE_OPTIONS, PAGE_INSTALLING, PAGE_DONE };
-
-struct PayloadItem {
-    int id = 0;
-    std::wstring kind;    // app / theme
-    std::wstring rel;     // Path relative to the installation directory.
-    std::wstring theme;   // Theme name when kind=theme.
-    unsigned long long size = 0;
-};
-
-struct ThemeGroup {
-    std::wstring name;
-    unsigned long long size = 0;
-    int imageCount = 0;
-    bool include = true;
-};
 
 struct Layout {
     D2D1_RECT_F captionMin, captionClose;
@@ -131,13 +124,6 @@ static float WindowHeight() { return g_s.page == PAGE_LANGUAGE ? kLanguageH : kW
 // ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
-static std::wstring JoinPath(const std::wstring& a, const std::wstring& b) {
-    if (a.empty()) return b;
-    std::wstring r = a;
-    if (r.back() != L'\\') r += L'\\';
-    return r + b;
-}
-
 static void EnsureDir(const std::wstring& dir) {
     std::wstring cur;
     for (size_t i = 0; i < dir.size(); ++i) {
@@ -162,23 +148,17 @@ static std::wstring FormatSize(unsigned long long bytes) {
 
 static std::wstring DefaultInstallDir() {
     wchar_t buf[MAX_PATH * 2] = {0};
-    SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf);
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2);
+    if (n == 0 || n >= MAX_PATH * 2) {
+        buf[0] = L'\0';
+        SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf);
+    }
     return JoinPath(JoinPath(buf, L"Programs"), kAppDisplay);
 }
 
 // Treat registered versions or an existing executable at the destination as an upgrade.
 static bool HasExistingInstall() {
-    for (const wchar_t* key : {
-            kUninstallKey,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TimeWall" }) {
-        HKEY opened = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &opened) == ERROR_SUCCESS) {
-            RegCloseKey(opened);
-            return true;
-        }
-    }
-    DWORD attributes = GetFileAttributesW(JoinPath(g_s.installDir, kAppExe).c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    return dw::setup::HasExistingInstallAt(g_s.installDir, true);
 }
 
 // Read the embedded manifest and group theme files into checkbox entries.
@@ -189,46 +169,7 @@ static void LoadManifest() {
     const char* data = (const char*)LockResource(h);
     DWORD size = SizeofResource(nullptr, res);
     if (!data || !size) return;
-    std::string text(data, size);
-    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF) text.erase(0, 3);   // BOM
-    std::wstring w;
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0);
-    w.resize(wlen);
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), (int)text.size(), &w[0], wlen);
-
-    std::wstringstream ss(w);
-    std::wstring line;
-    while (std::getline(ss, line)) {
-        if (line.empty()) continue;
-        PayloadItem it;
-        std::wstringstream ls(line);
-        std::wstring part;
-        int idx = 0;
-        while (std::getline(ls, part, L'|')) {
-            switch (idx++) {
-            case 0: it.id = _wtoi(part.c_str()); break;
-            case 1: it.kind = part; break;
-            case 2: it.rel = part; break;
-            case 3: it.theme = part; break;
-            case 4: it.size = _wtoi64(part.c_str()); break;
-            }
-        }
-        if (it.id) g_s.items.push_back(it);
-    }
-    for (auto& it : g_s.items) {
-        if (it.kind != L"theme") continue;
-        ThemeGroup* g = nullptr;
-        for (auto& t : g_s.themes) if (t.name == it.theme) g = &t;
-        if (!g) {
-            ThemeGroup ng;
-            ng.name = it.theme;
-            g_s.themes.push_back(ng);
-            g = &g_s.themes.back();
-        }
-        g->size += it.size;
-        if (it.rel.find(L".jpg") != std::wstring::npos || it.rel.find(L".png") != std::wstring::npos)
-            g->imageCount++;
-    }
+    dw::setup::ParsePayloadManifest(std::string_view(data, size), g_s.items, g_s.themes);
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +339,7 @@ static bool UpdateShortcut(const std::wstring& lnk, const std::wstring& target,
 }
 
 // Register the Apps & features uninstall entry.
-static void WriteRegistry(const std::wstring& icon) {
+static void WriteRegistry(const std::wstring& icon, const std::vector<PayloadItem>& selectedItems) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
                         nullptr) != ERROR_SUCCESS)
@@ -419,9 +360,7 @@ static void WriteRegistry(const std::wstring& icon) {
     DWORD one = 1;
     RegSetValueExW(key, L"NoModify", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
     RegSetValueExW(key, L"NoRepair", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
-    unsigned long long total = 0;
-    for (auto& it : g_s.items) total += it.size;
-    DWORD kb = (DWORD)(total / 1024);
+    DWORD kb = dw::setup::EstimatedInstallSizeKB(selectedItems);
     RegSetValueExW(key, L"EstimatedSize", 0, REG_DWORD, (const BYTE*)&kb, sizeof(kb));
     RegCloseKey(key);
 }
@@ -499,28 +438,26 @@ static void CleanLegacyInstall() {
 
 // Install in stages, processing messages after each stage to keep the UI responsive.
 static void RunInstall() {
-    g_s.totalCount = 0;
-    for (auto& it : g_s.items) {
-        if (it.kind == L"theme") {
-            bool inc = false;
-            for (auto& t : g_s.themes) if (t.name == it.theme && t.include) inc = true;
-            if (!inc) continue;
-        }
-        g_s.totalCount++;
-    }
+    const std::vector<PayloadItem> selected =
+        dw::setup::FilterSelectedPayloads(g_s.items, g_s.themes);
+    g_s.totalCount = static_cast<int>(selected.size());
     g_s.doneCount = 0;
     g_s.errorCount = 0;
     g_s.errorText.clear();
     g_s.page = PAGE_INSTALLING;
 
-    auto step = [&](const PayloadItem& it) {
-        g_s.currentFile = it.rel;
-        RenderFrame();
+    auto pumpMessages = []() {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    };
+
+    auto step = [&](const PayloadItem& it) {
+        g_s.currentFile = it.rel;
+        RenderFrame();
+        pumpMessages();
         if (!ExtractResource(it.id, JoinPath(g_s.installDir, it.rel))) {
             g_s.errorCount++;
             if (g_s.errorCount == 1) g_s.errorText = it.rel;   // Show the first failed filename and summarize any additional errors by count.
@@ -528,29 +465,25 @@ static void RunInstall() {
         g_s.doneCount++;
     };
 
-    // Request running apps to quit before updating; check both current and legacy window classes.
-    for (const wchar_t* cls : { L"DynamicWallpapersMainWindow", L"TimeWallMainWindow" }) {
-        if (HWND other = FindWindowW(cls, nullptr)) {
-            PostMessageW(other, WM_APP_QUIT, 0, 0);
-            Sleep(600);
-        }
-    }
+    // Request both legacy monolith and dual-process Daemon + UI instances to quit before updating.
+    RenderFrame();
+    pumpMessages();
+    dw::setup::StopRunningAppInstances(4000, pumpMessages);
+
     EnsureDir(g_s.installDir);
     CleanLegacyInstall();
     const std::wstring exe = JoinPath(g_s.installDir, kAppExe);
     const std::wstring icon = JoinPath(g_s.installDir, kShellIconFile);
-    for (auto& it : g_s.items) {
-        if (it.kind == L"theme") {
-            bool inc = false;
-            for (auto& t : g_s.themes) if (t.name == it.theme && t.include) inc = true;
-            if (!inc) continue;
-        }
+    for (const auto& it : selected) {
         const int errorsBefore = g_s.errorCount;
         step(it);
-        if ((it.rel == kAppExe || it.rel == kShellIconFile) && g_s.errorCount == errorsBefore) {
+        if ((dw::setup::EqualsIgnoreCase(it.rel, kAppExe) ||
+             dw::setup::EqualsIgnoreCase(it.rel, kUiExe) ||
+             dw::setup::EqualsIgnoreCase(it.rel, kShellIconFile)) &&
+            g_s.errorCount == errorsBefore) {
             const auto changed = JoinPath(g_s.installDir, it.rel);
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, changed.c_str(), nullptr);
-            if (it.rel == kShellIconFile) {
+            if (dw::setup::EqualsIgnoreCase(it.rel, kShellIconFile)) {
                 // Already pinned shortcuts may still refer to the previous icon file.
                 for (const wchar_t* oldIcon : {L"DynamicWallpapers-logo-v2.ico", L"DynamicWallpapers-logo-v3.ico", L"DynamicWallpapers-logo-v4.ico"}) {
                     const auto previous = JoinPath(g_s.installDir, oldIcon);
@@ -578,20 +511,20 @@ static void RunInstall() {
         UpdateShortcut(JoinPath(dir, std::wstring(kAppDisplay) + L".lnk"), exe,
                        shortcutDesc, icon, g_s.startMenuLnk);
     }
-    // Start with Windows.
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER,
-                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
-        if (g_s.autoStart) {
-            std::wstring cmd = L"\"" + exe + L"\" --autostart";   // Start silently in the system tray.
-            RegSetValueExW(key, kAppDisplay, 0, REG_SZ, (const BYTE*)cmd.c_str(),
-                           (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
-        }
-        RegDeleteValueW(key, kLegacyAppName);      // Remove the old startup entry so only one remains.
-        RegCloseKey(key);
+
+    // Configure Task Scheduler 0-delay logon autostart (cleaning legacy Run keys) and sync config.ini.
+    Config cfg = LoadConfig();
+    dw::AutoStartEngine eng = dw::AutoStartEngine::None;
+    if (cfg.zeroResident && cfg.autoSwitch && cfg.switchMode == 0) {
+        dw::SyncZeroResidentTasks(true, cfg.autoSwitch, cfg.switchMode, g_s.autoStart,
+                                  cfg.dayStart, cfg.nightStart, exe, &eng);
+    } else {
+        eng = dw::setup::ApplySetupAutoStart(g_s.autoStart, exe);
     }
-    WriteRegistry(icon);
+    cfg.startOnBoot = (eng != dw::AutoStartEngine::None);
+    SaveConfig(cfg);
+
+    WriteRegistry(icon, selected);
     g_s.finished = true;
     g_s.page = PAGE_DONE;
 }
@@ -713,6 +646,16 @@ void RenderFrame() {
                D2D1::RectF(kPadX, 96, kWinW - kPadX, 120), p.textSecondary);
 
         g.text(Tr(L"Install location", L"安装位置"), fSec, D2D1::RectF(kPadX, 132, 200, 152), p.textSecondary);
+        {
+            const DeploymentPathAdvice adv = EvaluateDeploymentPath(g_s.installDir);
+            IDWriteTextFormat* fHint = g.format(FONT_UI, 11.5f, DWRITE_FONT_WEIGHT_NORMAL,
+                                                DWRITE_TEXT_ALIGNMENT_TRAILING);
+            const wchar_t* hintText = adv.recommended
+                ? Tr(L"Recommended system SSD ASCII path", L"推荐：系统盘纯 ASCII 路径（冷启动最快）")
+                : Tr(L"Tip: system SSD ASCII path boots fastest", L"建议安装至系统盘纯英文路径以提速冷启动");
+            g.text(hintText, fHint, D2D1::RectF(200, 132, kWinW - kPadX, 152),
+                   adv.recommended ? p.textSecondary : (p.dark ? p.dayDot : ColHex(0x8A5A00)));
+        }
         D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(g_s.L.dirBox, 6, 6);
         g.fillRound(rr, p.ctrlFill);
         g.strokeRound(rr, p.ctrlStroke, 1.0f);
@@ -852,7 +795,7 @@ static void ActivateControl(HWND h, int id) {
     case CID_CHK_STARTMENU: g_s.startMenuLnk = !g_s.startMenuLnk; break;
     case CID_CHK_AUTOSTART: g_s.autoStart = !g_s.autoStart; break;
     case CID_INSTALL:
-        if (g_s.items.empty()) {
+        if (g_s.items.empty() || !dw::setup::HasRequiredAppPayloads(g_s.items)) {
             InstallDialog(h, SetupTitle(), Tr(L"Installer data is missing", L"缺少安装数据"),
                           Tr(L"Download a new copy of the installer and try again.", L"请重新下载安装程序后再试。"),
                           TD_ERROR_ICON, Tr(L"OK", L"确定"));

@@ -12,7 +12,6 @@ IDR_DIALOG_MANIFEST 24  "common-controls.manifest"
 LANGUAGE 0x09, 0x01 // English (United States).
 
 IDI_APPICON     ICON    "app.ico"
-IDI_TASKBAR_V5  ICON    "app.ico"
 IDR_LOGO_PNG    RCDATA  "logo_ui.png"
 
 STRINGTABLE
@@ -36,8 +35,8 @@ BEGIN
             VALUE "CompanyName",      "Dynamic Wallpapers"
             VALUE "FileDescription",  "Dynamic Wallpapers"
             VALUE "FileVersion",      DW_VERSION_TEXT
-            VALUE "InternalName",     "DynamicWallpapers"
-            VALUE "OriginalFilename", "DynamicWallpapers.exe"
+            VALUE "InternalName",     "DynamicWallpapersUI"
+            VALUE "OriginalFilename", "DynamicWallpapersUI.exe"
             VALUE "ProductName",      "Dynamic Wallpapers"
             VALUE "ProductVersion",   DW_VERSION_TEXT
             VALUE "LegalCopyright",   "MIT License"

@@ -1,0 +1,43 @@
+// Single-file portable launcher resources: icon and version metadata.
+// CMake combines this with generated payload.rc into portable_bundle.rc.
+#include "resource.h"
+#include "version.h"
+#include <winver.h>
+
+LANGUAGE 0x09, 0x01 // English (United States).
+
+IDI_APPICON     ICON    "app.ico"
+
+STRINGTABLE
+BEGIN
+    IDS_SHELL_TITLE "Dynamic Wallpapers (Portable)"
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION     DW_VERSION_NUM
+ PRODUCTVERSION  DW_VERSION_NUM
+ FILEFLAGSMASK   0x3fL
+ FILEFLAGS       0x0L
+ FILEOS          VOS_NT_WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Dynamic Wallpapers"
+            VALUE "FileDescription",  "Dynamic Wallpapers (Single-File Portable)"
+            VALUE "FileVersion",      DW_VERSION_TEXT
+            VALUE "InternalName",     "DynamicWallpapers-portable"
+            VALUE "OriginalFilename", "DynamicWallpapers-portable.exe"
+            VALUE "ProductName",      "Dynamic Wallpapers"
+            VALUE "ProductVersion",   DW_VERSION_TEXT
+            VALUE "LegalCopyright",   "MIT License"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

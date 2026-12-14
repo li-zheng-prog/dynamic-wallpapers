@@ -36,7 +36,7 @@ inline bool ResolveInstallLanguage(const wchar_t* tag, bool windowsChinese) {
 inline bool ReadInstallLanguage(HKEY key, bool windowsChinese) {
     wchar_t tag[16] = {};
     DWORD size = sizeof(tag);
-    if (!key || RegGetValueW(key, nullptr, kInstallLanguageValue, RRF_RT_REG_SZ,
+    if (!key || RegGetValueW(key, nullptr, ::kInstallLanguageValue, RRF_RT_REG_SZ,
                             nullptr, tag, &size) != ERROR_SUCCESS)
         tag[0] = L'\0';
     return ResolveInstallLanguage(tag, windowsChinese);
@@ -45,14 +45,14 @@ inline bool ReadInstallLanguage(HKEY key, bool windowsChinese) {
 inline LONG WriteInstallLanguage(HKEY key, bool chinese) {
     const wchar_t* tag = InstallLanguageTag(chinese);
     const DWORD bytes = (lstrlenW(tag) + 1) * sizeof(wchar_t);
-    return RegSetValueExW(key, kInstallLanguageValue, 0, REG_SZ,
+    return RegSetValueExW(key, ::kInstallLanguageValue, 0, REG_SZ,
                           reinterpret_cast<const BYTE*>(tag), bytes);
 }
 
 inline bool InstalledLanguageIsChinese() {
-    const bool windowsChinese = WindowsPrefersChinese();
+    const bool windowsChinese = ::WindowsPrefersChinese();
     HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ::kUninstallKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return windowsChinese;
     const bool chinese = ReadInstallLanguage(key, windowsChinese);
     RegCloseKey(key);

@@ -10,7 +10,12 @@
 struct ThumbRequest {
     size_t generation = 0;
     int index = -1;
-    std::wstring path;
+    std::wstring path;                    // Primary (day) image path.
+    int slot = 0;                         // 0 = day, 1 = night, 2 = pre-composited day/night split card.
+    UINT maxWidth = 420;                  // Max decoded width in pixels (single-image mode).
+    std::wstring secondaryPath;           // Optional night image path when slot == 2 (empty = full primary).
+    UINT targetWidth = 0;                 // Exact cover-composited target width when slot == 2.
+    UINT targetHeight = 0;                // Exact cover-composited target height when slot == 2.
 };
 
 struct ThumbResult {

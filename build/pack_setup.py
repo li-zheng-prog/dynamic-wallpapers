@@ -1,80 +1,175 @@
-"""Package embedded installer resources from the app and theme payload directory.
+"""Package embedded installer resources from the app and theme payload files.
 Assign each file a resource ID and generate:
-  - payload.rc: one RCDATA entry per file, with IDs starting at 1001.
+  - payload.rc: one RCDATA entry per file, with IDs starting at 1001 (< 2000).
   - payload_manifest.txt: also embedded as RCDATA ID 2000; the installer reads it
     to determine which files belong to each optional theme.
 Manifest format (UTF-8, per line): id|kind|relative path|theme name|bytes
 
-Usage: python pack_setup.py <payload-directory> <output-directory> [<shell-icon> <installed-name>]
+Supported invocations:
+  Positional (legacy):
+    python pack_setup.py <payload-directory> <output-directory> [<shell-icon> <installed-name>]
+  Structured flags (CMake):
+    python pack_setup.py --out <output-directory> --app <file> [--app <file> ...]
+                         [--themes <themes-dir>] [--shell-icon <ico> --shell-icon-name <name>]
+                         [--allow-partial]
 """
+import argparse
 import fnmatch
 import os
 import sys
 
+REQUIRED_EXES = ("dynamicwallpapers.exe", "dynamicwallpapersui.exe")
+MANIFEST_RES_ID = 2000
 
-def collect(payload_dir, shell_icon=None):
+
+def collect_from_payload_dir(payload_dir, shell_icon=None):
     items = []
     nid = 1001
-    # Top-level files, including the application executable.
+    # Top-level files, including the application executables.
     for name in sorted(os.listdir(payload_dir)):
         if shell_icon and fnmatch.fnmatch(name, "DynamicWallpapers-logo-v*.ico"):
             continue  # Never package an old icon from a reused build directory.
         p = os.path.join(payload_dir, name)
         if os.path.isfile(p):
-            items.append((nid, "app", name, "", os.path.getsize(p)))
+            items.append((nid, "app", name, "", os.path.getsize(p), os.path.abspath(p)))
             nid += 1
     if shell_icon:
         source, name = shell_icon
-        items.append((nid, "app", name, "", os.path.getsize(source)))
+        source = os.path.abspath(source)
+        items.append((nid, "app", name, "", os.path.getsize(source), source))
         nid += 1
     # Themes, each in its own subdirectory.
     tdir = os.path.join(payload_dir, "themes")
     if os.path.isdir(tdir):
-        for theme in sorted(os.listdir(tdir)):
-            tp = os.path.join(tdir, theme)
-            if not os.path.isdir(tp):
-                continue
-            for root, _dirs, files in os.walk(tp):
-                for f in sorted(files):
-                    full = os.path.join(root, f)
-                    rel = os.path.relpath(full, payload_dir).replace("/", "\\")
-                    items.append((nid, "theme", rel, theme, os.path.getsize(full)))
-                    nid += 1
+        items, nid = append_themes(items, nid, tdir)
     return items
 
 
-def main():
-    if len(sys.argv) not in (3, 5):
-        sys.exit("Usage: pack_setup.py <payload-directory> <output-directory> [<shell-icon> <installed-name>]")
-    payload_dir = os.path.abspath(sys.argv[1])
-    out_dir = os.path.abspath(sys.argv[2])
-    os.makedirs(out_dir, exist_ok=True)
-    shell_icon = (os.path.abspath(sys.argv[3]), sys.argv[4]) if len(sys.argv) == 5 else None
-    items = collect(payload_dir, shell_icon)
-    if not items:
-        print("!! Payload directory is empty:", payload_dir)
-        sys.exit(1)
+def append_themes(items, nid, themes_dir):
+    for theme in sorted(os.listdir(themes_dir)):
+        tp = os.path.join(themes_dir, theme)
+        if not os.path.isdir(tp):
+            continue
+        for root, _dirs, files in os.walk(tp):
+            for f in sorted(files):
+                full = os.path.abspath(os.path.join(root, f))
+                rel_in_themes = os.path.relpath(full, themes_dir).replace("/", "\\")
+                rel = f"themes\\{rel_in_themes}"
+                items.append((nid, "theme", rel, theme, os.path.getsize(full), full))
+                nid += 1
+    return items, nid
 
+
+def collect_from_flags(app_files, themes_dir, shell_icon):
+    items = []
+    nid = 1001
+    seen_names = set()
+    for app_path in app_files:
+        full = os.path.abspath(app_path)
+        if not os.path.isfile(full):
+            sys.exit(f"!! Missing app payload file: {full}")
+        name = os.path.basename(full)
+        if shell_icon and fnmatch.fnmatch(name, "DynamicWallpapers-logo-v*.ico"):
+            continue
+        key = name.lower()
+        if key in seen_names:
+            sys.exit(f"!! Duplicate app payload filename: {name}")
+        seen_names.add(key)
+        items.append((nid, "app", name, "", os.path.getsize(full), full))
+        nid += 1
+
+    if shell_icon:
+        source, name = shell_icon
+        source = os.path.abspath(source)
+        if not os.path.isfile(source):
+            sys.exit(f"!! Missing shell icon file: {source}")
+        items.append((nid, "app", name, "", os.path.getsize(source), source))
+        nid += 1
+
+    if themes_dir:
+        tdir = os.path.abspath(themes_dir)
+        if not os.path.isdir(tdir):
+            sys.exit(f"!! Missing themes directory: {tdir}")
+        items, nid = append_themes(items, nid, tdir)
+
+    return items
+
+
+def validate_items(items, allow_partial):
+    if not items:
+        sys.exit("!! Payload is empty")
+    for (nid, _kind, rel, _theme, _size, _source) in items:
+        if nid >= MANIFEST_RES_ID:
+            sys.exit(f"!! Payload resource ID {nid} ({rel}) collides with RES_MANIFEST ({MANIFEST_RES_ID})")
+
+    if not allow_partial:
+        app_names = {
+            rel.lower()
+            for (_nid, kind, rel, _theme, _size, _source) in items
+            if kind == "app"
+        }
+        missing = [exe for exe in REQUIRED_EXES if exe not in app_names]
+        if missing:
+            sys.exit(
+                "!! Dual-process payload check failed; missing required executable(s): "
+                + ", ".join(missing)
+            )
+
+
+def emit_outputs(items, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
     manifest_lines = [f"{i[0]}|{i[1]}|{i[2]}|{i[3]}|{i[4]}" for i in items]
     manifest_path = os.path.join(out_dir, "payload_manifest.txt")
     with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(manifest_lines) + "\n")
 
     rc = ['#include "resource.h"', "", "/* Generated by build/pack_setup.py; do not edit manually. */"]
-    for (nid, kind, rel, theme, size) in items:
-        source = shell_icon[0] if shell_icon and rel == shell_icon[1] else os.path.join(payload_dir, rel.replace("\\", "/"))
+    for (nid, _kind, _rel, _theme, _size, source) in items:
         full = source.replace("\\", "/")
         rc.append(f'{nid} RCDATA "{full}"')
-    rc.append(f'2000 RCDATA "{manifest_path.replace(chr(92), "/")}"')
+    rc.append(f'{MANIFEST_RES_ID} RCDATA "{manifest_path.replace(chr(92), "/")}"')
     rc_path = os.path.join(out_dir, "payload.rc")
     with open(rc_path, "w", encoding="utf-8", newline="\r\n") as f:
         f.write("\n".join(rc) + "\n")
 
     total = sum(i[4] for i in items)
     print(f"payload: {len(items)} files, {total/1024/1024:.1f} MB total")
-    for (nid, kind, rel, theme, size) in items[:3]:
-        print(f"  [{nid}] {kind} {rel} ({size/1024/1024:.1f} MB)")
+    for (nid, kind, rel, _theme, size, _source) in items[:4]:
+        print(f"  [{nid}] {kind} {rel} ({size/1024/1024:.2f} MB)")
     print(f"  ... {len(items)} entries -> {rc_path}")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and not argv[0].startswith("--"):
+        if len(argv) not in (2, 4):
+            sys.exit(
+                "Usage: pack_setup.py <payload-directory> <output-directory> [<shell-icon> <installed-name>]"
+            )
+        payload_dir = os.path.abspath(argv[0])
+        out_dir = os.path.abspath(argv[1])
+        shell_icon = (os.path.abspath(argv[2]), argv[3]) if len(argv) == 4 else None
+        items = collect_from_payload_dir(payload_dir, shell_icon)
+        validate_items(items, allow_partial=False)
+        emit_outputs(items, out_dir)
+        return
+
+    parser = argparse.ArgumentParser(description="Generate installer payload.rc and payload_manifest.txt")
+    parser.add_argument("--out", required=True, help="Output directory for payload.rc and payload_manifest.txt")
+    parser.add_argument("--app", action="append", default=[], help="Top-level application file to embed")
+    parser.add_argument("--themes", default="", help="Themes directory to embed under themes/")
+    parser.add_argument("--shell-icon", default="", help="Path to generated .ico file")
+    parser.add_argument("--shell-icon-name", default="", help="Installed filename for shell icon")
+    parser.add_argument("--allow-partial", action="store_true", help="Skip dual-EXE completeness check")
+    args = parser.parse_args(argv)
+
+    if bool(args.shell_icon) != bool(args.shell_icon_name):
+        sys.exit("!! --shell-icon and --shell-icon-name must be provided together")
+    shell_icon = (args.shell_icon, args.shell_icon_name) if args.shell_icon else None
+
+    items = collect_from_flags(args.app, args.themes, shell_icon)
+    validate_items(items, allow_partial=args.allow_partial)
+    emit_outputs(items, os.path.abspath(args.out))
 
 
 if __name__ == "__main__":

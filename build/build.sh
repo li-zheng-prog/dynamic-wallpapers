@@ -1,76 +1,126 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  build.sh - Build the app and installer with MinGW-w64 g++.
-#  Outputs: dist/DynamicWallpapers-portable.exe (no installation required)
-#           dist/DynamicWallpapersSetup.exe (app and example themes, about 24 MB)
-#  The application has used the name Dynamic Wallpapers since 2026-09-29.
-#  Copy sources to D:\DynamicWallpapers_build because g++/windres cannot reliably
-#  handle non-ASCII source paths, then copy the outputs back to dist/.
-#  Usage: bash build/build.sh from Git Bash.
-#  Requirements: D:\mingw64 (MinGW-w64 g++ 16+) and Python with Pillow.
+#  build.sh - Build Dynamic Wallpapers (Daemon + UI + Setup) via CMake + Ninja.
+#  Outputs:
+#    dist/DynamicWallpapers-portable/ (DynamicWallpapers.exe, DynamicWallpapersUI.exe, portable.mode, themes/)
+#    dist/DynamicWallpapers-portable.zip
+#    dist/DynamicWallpapers-portable.exe (single-file self-contained portable)
+#    dist/DynamicWallpapersSetup.exe (installable setup)
+#
+#  Copies sources to D:/DynamicWallpapers_build because MinGW windres.exe
+#  cannot reliably handle non-ASCII source paths, then copies outputs to dist/.
+#  Usage: bash build/build.sh  (set DW_BUILD_TESTS=ON to also compile test targets)
+#  Requirements: D:\mingw64 (g++, windres, objdump, cmake, ninja) and Python + Pillow.
 # ============================================================================
-set -e
+set -euo pipefail
 
-GXX=/d/mingw64/bin/g++.exe
-WINDRES=/d/mingw64/bin/windres.exe
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"       # MSYS path for cp/cd.
-ROOTW="$(cd "$(dirname "$0")/.." && pwd -W)"   # Windows path for native tools.
-BUILD="D:/DynamicWallpapers_build"
+MINGW_BIN="/d/mingw64/bin"
+CMAKE="$MINGW_BIN/cmake.exe"
+NINJA="$MINGW_BIN/ninja.exe"
+CXX_WIN="D:/mingw64/bin/g++.exe"
+RC_WIN="D:/mingw64/bin/windres.exe"
+NINJA_WIN="D:/mingw64/bin/ninja.exe"
+OBJDUMP="$MINGW_BIN/objdump.exe"
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD="/d/DynamicWallpapers_build"
+BUILDW="D:/DynamicWallpapers_build"
+SRC_STAGE="$BUILD/src_tree"
+SRC_STAGEW="$BUILDW/src_tree"
+CMAKE_OUT="$BUILD/out"
+CMAKE_OUTW="$BUILDW/out"
 DIST="$ROOT/dist"
-LOGO="$ROOTW/logo.png"
-# APPEXE and PORTABLE have different purposes:
-#   APPEXE is the compiled and installed filename referenced by setup.cpp kAppExe.
-#   Shortcuts and uninstall entries rely on it; do not append -portable here.
-#   PORTABLE is only the distribution filename used under dist/.
-APPEXE="DynamicWallpapers.exe"
-PORTABLE="DynamicWallpapers-portable.exe"
-SETUPEXE="DynamicWallpapersSetup.exe"
+DISTW="$(cd "$ROOT" && pwd -W)/dist"
+DW_BUILD_TESTS="${DW_BUILD_TESTS:-OFF}"
+PYTHON_WIN="${PYTHON_WIN:-$(python -c 'import sys; print(sys.executable.replace("\\", "/"))')}"
 
-CXXFLAGS="-std=c++17 -municode -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DNTDDI_VERSION=0x0A000000 -Wall -Wno-unknown-pragmas"
-LIBS="-lole32 -luuid -luser32 -lgdi32 -lshell32 -lshlwapi -ladvapi32 -ldwmapi -ld2d1 -ldwrite -ld3d11 -ldxgi -ldcomp -lwindowscodecs -lwinmm -limm32 -static -static-libgcc -static-libstdc++"
+for tool in "$CMAKE" "$NINJA" "$OBJDUMP"; do
+    if [ ! -x "$tool" ]; then
+        echo "!! Required build tool missing: $tool" >&2
+        exit 1
+    fi
+done
 
-echo "==> Preparing build directory $BUILD"
+echo "==> Staging pure-ASCII source tree in $BUILD"
 rm -rf "$BUILD"
-mkdir -p "$BUILD/src" "$BUILD/setup" "$BUILD/payload/themes" "$DIST"
+mkdir -p "$SRC_STAGE/build" "$SRC_STAGE/src/ui_kit" "$SRC_STAGE/setup" "$SRC_STAGE/themes" "$DIST"
 
-echo "==> Copying source files"
-cp "$ROOT"/src/*.cpp "$ROOT"/src/*.h "$ROOT"/src/*.rc "$ROOT"/src/*.manifest "$BUILD/src/"
-cp "$ROOT"/setup/*.cpp "$ROOT"/setup/*.rc "$BUILD/setup/"
+cp "$ROOT/CMakeLists.txt" "$ROOT/logo.png" "$SRC_STAGE/"
+cp "$ROOT"/src/*.cpp "$ROOT"/src/*.h "$ROOT"/src/*.rc "$ROOT"/src/*.manifest "$SRC_STAGE/src/"
+cp "$ROOT"/src/ui_kit/*.cpp "$ROOT"/src/ui_kit/*.h "$SRC_STAGE/src/ui_kit/"
+cp "$ROOT"/setup/*.cpp "$ROOT"/setup/*.h "$ROOT"/setup/*.rc "$SRC_STAGE/setup/"
+cp "$ROOT/build/make_icon.py" "$ROOT/build/pack_setup.py" "$SRC_STAGE/build/"
+cp -r "$ROOT/themes/." "$SRC_STAGE/themes/"
 
-echo "==> Generating shared application and installer icons"
-python "$ROOTW/build/make_icon.py" "$BUILD/src/app.ico" "$LOGO"
+if [ "$DW_BUILD_TESTS" = "ON" ] || [ "$DW_BUILD_TESTS" = "1" ]; then
+    mkdir -p "$SRC_STAGE/tests"
+    cp "$ROOT"/tests/*.cpp "$SRC_STAGE/tests/"
+fi
 
-echo "==> Compiling application"
-cd "$BUILD/src"
-"$WINDRES" -I. --codepage=65001 -i app.rc -o app_res.o
-"$GXX" $CXXFLAGS -mwindows -o "$APPEXE" \
-    main.cpp gfx.cpp ui.cpp core.cpp thumbs.cpp app_res.o \
-    -include windowsx.h $LIBS
-cp "$APPEXE" "$DIST/$PORTABLE"
-# Portable themes live beside the executable; dist/ is ignored by Git.
-# Remove the old theme copy first to avoid nesting themes/themes on repeated builds.
-rm -rf "$DIST/themes"
-cp -r "$ROOT/themes" "$DIST/themes"
-echo "    Portable app: $DIST/$PORTABLE"
+echo "==> Configuring CMake + Ninja (Release, DW_BUILD_TESTS=$DW_BUILD_TESTS)"
+"$CMAKE" -S "$SRC_STAGEW" -B "$CMAKE_OUTW" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER="$CXX_WIN" \
+    -DCMAKE_RC_COMPILER="$RC_WIN" \
+    -DCMAKE_MAKE_PROGRAM="$NINJA_WIN" \
+    -DPython3_EXECUTABLE="$PYTHON_WIN" \
+    -DDW_BUILD_SETUP=ON \
+    -DDW_BUILD_PORTABLE=ON \
+    -DDW_BUILD_TESTS="$DW_BUILD_TESTS"
 
-# Build the installer payload with themes from the repository root.
-echo "==> Collecting installer payload"
-cp "$BUILD/src/$APPEXE" "$BUILD/payload/"
-cp -r "$ROOT/themes/." "$BUILD/payload/themes/"
+echo "==> Building all targets with Ninja"
+"$CMAKE" --build "$CMAKE_OUTW" --parallel
 
-echo "==> Generating payload resources"
-python "$ROOTW/build/pack_setup.py" "$BUILD/payload" "$BUILD/setup" \
-    "$BUILD/src/app.ico" DynamicWallpapers-logo-v5.ico
+DAEMON_EXE="$CMAKE_OUT/DynamicWallpapers.exe"
+UI_EXE="$CMAKE_OUT/DynamicWallpapersUI.exe"
+SETUP_EXE="$CMAKE_OUT/DynamicWallpapersSetup.exe"
+PORTABLE_EXE="$CMAKE_OUT/DynamicWallpapers-portable.exe"
+APP_ICO="$CMAKE_OUT/generated_res/app.ico"
 
-echo "==> Compiling installer"
-cd "$BUILD/setup"
-"$WINDRES" -I"$BUILD/src" --codepage=65001 -i setup.rc -o setup_res.o
-"$WINDRES" -I"$BUILD/src" --codepage=65001 -i payload.rc -o payload_res.o
-"$GXX" $CXXFLAGS -mwindows -o "$SETUPEXE" \
-    setup.cpp "$BUILD/src/gfx.cpp" "$BUILD/src/ui.cpp" \
-    setup_res.o payload_res.o -I"$BUILD/src" -include windowsx.h $LIBS
-cp "$SETUPEXE" "$DIST/$SETUPEXE"
+echo "==> Auditing DynamicWallpapers.exe PE import table (pure Win32: zero graphics/COM/Shell static DLLs)"
+DLL_IMPORTS="$("$OBJDUMP" -p "$DAEMON_EXE" | grep -i "DLL Name:" || true)"
+echo "$DLL_IMPORTS"
+if echo "$DLL_IMPORTS" | grep -qiE "gdi32|gdiplus|d2d1|d3d11|dxgi|dcomp|dwrite|dwmapi|windowscodecs|uxtheme|imm32|propsys|winmm|comctl32|shell32|ole32|oleaut32|taskschd|libstdc|libwinpthread"; then
+    echo "!! Forbidden graphics/UI/COM/Shell DLL detected in DynamicWallpapers.exe import table!" >&2
+    exit 1
+fi
+
+echo "==> Packaging portable distribution in $DIST/DynamicWallpapers-portable"
+PORTABLE_DIR="$DIST/DynamicWallpapers-portable"
+PORTABLE_ZIP="$DIST/DynamicWallpapers-portable.zip"
+rm -rf "$PORTABLE_DIR" "$PORTABLE_ZIP"
+mkdir -p "$PORTABLE_DIR/themes"
+cp "$DAEMON_EXE" "$PORTABLE_DIR/DynamicWallpapers.exe"
+cp "$UI_EXE" "$PORTABLE_DIR/DynamicWallpapersUI.exe"
+cp "$APP_ICO" "$PORTABLE_DIR/DynamicWallpapers-logo-v5.ico"
+: > "$PORTABLE_DIR/portable.mode"
+cp -r "$ROOT/themes/." "$PORTABLE_DIR/themes/"
+
+python - "$DISTW/DynamicWallpapers-portable" "$DISTW/DynamicWallpapers-portable.zip" <<'PY'
+import os
+import sys
+import zipfile
+
+src_dir, out_zip = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for root, _dirs, files in os.walk(src_dir):
+        for fn in sorted(files):
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, os.path.dirname(src_dir))
+            zf.write(full, rel)
+PY
+
+echo "==> Copying installer to $DIST/DynamicWallpapersSetup.exe"
+cp "$SETUP_EXE" "$DIST/DynamicWallpapersSetup.exe"
+
+echo "==> Copying single-file portable to $DIST/DynamicWallpapers-portable.exe"
+cp "$PORTABLE_EXE" "$DIST/DynamicWallpapers-portable.exe"
 
 echo
 echo "==> Build complete"
-ls -la "$DIST/$PORTABLE" "$DIST/$SETUPEXE"
+ls -la \
+    "$PORTABLE_DIR/DynamicWallpapers.exe" \
+    "$PORTABLE_DIR/DynamicWallpapersUI.exe" \
+    "$PORTABLE_ZIP" \
+    "$DIST/DynamicWallpapers-portable.exe" \
+    "$DIST/DynamicWallpapersSetup.exe"

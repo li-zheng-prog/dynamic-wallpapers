@@ -1,61 +1,73 @@
+<div align="center">
+
+<img src="logo.png" alt="Dynamic Wallpapers logo" width="112" />
+
 # Dynamic Wallpapers
 
-A Windows desktop app that automatically switches between light and dark wallpapers
-on a schedule or with the Windows app theme. Built with C++ and Direct2D, with a
-custom interface inspired by WinUI 3.
+**Lightweight, native Windows 10/11 dynamic wallpaper switcher with a zero-graphics Win32 daemon and a lazy-loaded Material You + Apple Squircle UI.**
 
-**Requires Windows 10 or later.**
+[![GitHub Release](https://img.shields.io/github/v/release/li-zheng-prog/dynamic-wallpapers?style=flat-square&color=2563eb)](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest)
+[![GitHub Downloads](https://img.shields.io/github/downloads/li-zheng-prog/dynamic-wallpapers/total?style=flat-square&color=0ea5e9)](https://github.com/li-zheng-prog/dynamic-wallpapers/releases)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6?style=flat-square&logo=windows)
+![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square&logo=cplusplus)
+![Build](https://img.shields.io/badge/Build-CMake%20%2B%20Ninja-064F8C?style=flat-square&logo=cmake)
+[![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 
-## Contents
+[Features](#features) • [Previews](#previews) • [Installation](#installation) • [Getting Started](#getting-started) • [Architecture](#architecture) • [CLI & Diagnostics](#cli--diagnostics) • [Building & Testing](#building--testing)
 
-- [Features](#features)
-- [Download and install](#download-and-install)
-- [Getting started](#getting-started)
-- [Themes and configuration](#themes-and-configuration)
-- [Command-line options](#command-line-options)
-- [Development](#development)
-- [License and acknowledgments](#license-and-acknowledgments)
+</div>
+
+---
+
+Dynamic Wallpapers automatically switches between light and dark desktop wallpapers on a daily schedule or in sync with the Windows app appearance. Built in C++17 with a PowerToys-style dual-process architecture, it pairs an ultra-slim native background daemon (`DynamicWallpapers.exe`) with an on-demand Material You UI (`DynamicWallpapersUI.exe`)—and offers an optional **Zero-Resident Power Saver (0 MB)** mode for scheduled switching with zero background processes.
+
+**System requirement:** Windows 10 or Windows 11 (x64).
+
+> [!NOTE]
+> Upgrading from legacy **TimeWall**? Dynamic Wallpapers automatically migrates `%APPDATA%\TimeWall` configuration, `[TimeWall]` INI sections, user themes, and legacy shortcuts/startup entries on first run or install.
+
+## Previews
+
+<!-- TODO: Add UI screenshots (e.g., docs/preview-themes.png, docs/preview-settings.png) when captured. -->
+
+### Bundled Theme Example — *Big Sur Graphic*
+
+| Daytime (Light) | Nighttime (Dark) |
+| :---: | :---: |
+| <img src="themes/Big%20Sur%20Graphic/Big%20Sur%20Graphic_1.jpg" alt="Big Sur Graphic daytime wallpaper" width="420" /> | <img src="themes/Big%20Sur%20Graphic/Big%20Sur%20Graphic_2.jpg" alt="Big Sur Graphic nighttime wallpaper" width="420" /> |
 
 ## Features
 
-| Feature | Description |
-| --- | --- |
-| Automatic switching | Set day and night start times, or follow the Windows app theme, including Custom color mode. |
-| Theme management | Browse a responsive card grid, create themes from two images, rename themes, and move unwanted themes to the Recycle Bin. |
-| Wallpaper positioning | Choose center, tile, stretch, fit, fill, or span across monitors. |
-| App appearance | Choose system, light, or dark appearance, set the app language, and select Chinese and English fonts independently. |
-| Window effects | Use live system acrylic on supported Windows 11 versions, or a solid background on Windows 10. Custom wallpaper-based blur is also available. |
-| Background operation | Keep switching from the system tray and optionally start silently with Windows. |
-| Native integration | Native minimize and restore animations, support for system animation settings, and IME input for theme names. |
+- **Dual-Process Efficiency**: `DynamicWallpapers.exe` handles tray hosting, scheduling, and wallpaper application with zero graphics, DWM, DirectX, or IME static imports. `DynamicWallpapersUI.exe` launches lazily on demand and exits cleanly when closed to the tray, returning UI/GPU memory to zero.
+- **Zero-Resident Power Saver (0 MB)**: In **Schedule** mode, replace the background tray daemon with two daily Windows Task Scheduler triggers (`_Day` / `_Night`) that run `DynamicWallpapers.exe --apply` once and exit immediately (**0 background processes, 0 MB RAM**).
+- **Event-Driven Switching**: Switch by configurable **Day Start** / **Night Start** times (via `WaitableTimer`) or automatically follow the Windows app theme (via Registry `Personalize` watch + `WM_SETTINGCHANGE`), with zero idle polling loops.
+- **Fast Logon Autostart**: Registers a zero-delay (`PT0S`) Task Scheduler `TASK_TRIGGER_LOGON` entry (`ExecutionTimeLimit=PT0S`, battery-safe) with automatic Registry `Run` fallback if restricted by group policy.
+- **Material You & Apple Squircle UI**: Custom `dw_ui_kit` featuring OKLCH perceptual dynamic palettes across 7 accent schemes (**System**, **Classic Blue**, **Sage Green**, **Terracotta**, **Lavender**, **Sea Salt**, **Berry Pink**), pure achromatic dark surfaces (`R = G = B`), continuous-curvature corners, spring animations, and a dockable floating navigation bar (**Left / Right / Bottom**).
+- **Windows 11 Materials & Smooth Windowing**: Supports **Acrylic** (default), **Mica**, and **Solid** window materials on Windows 11 (with Solid fallback on Windows 10), native `WM_NCCALCSIZE` frameless resizing, and reusable 32bpp premultiplied `CachedBuffer` compositing with SSE2 acceleration.
+- **Theme Library & Drag-and-Drop Import**: Responsive card grid with async WIC split day/night thumbnails, hover rename/delete pills, drag-and-drop folder import, full Unicode/IME theme naming, WinDynamicDesktop `theme.json` compatibility, and safe deletion to the Windows Recycle Bin.
+- **Bilingual UI & Custom Typography**: Instant switching between **System**, **简体中文**, and **English**, with independent Chinese and English font selection, font search, and live mixed-script preview.
+- **Fullscreen & Manual Override Awareness**: Defers scheduled switches while fullscreen games or presentations are active (`SHQueryUserNotificationState`), preserves your Windows Personalization wallpaper fit mode, and respects manual external wallpaper changes.
 
-## Download and install
+## Installation
 
-Download the installer, portable executable, or example theme archive from
-[Releases](../../releases):
+Download the latest release from [GitHub Releases](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest):
 
-| File | Use |
-| --- | --- |
-| [DynamicWallpapersSetup.exe](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest/download/DynamicWallpapersSetup.exe) | Install the app with an example theme and a Windows uninstall entry. |
-| [DynamicWallpapers-portable.exe](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest/download/DynamicWallpapers-portable.exe) | Run the app without installation. |
-| [themes.zip](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest/download/themes.zip) | Add the example theme to the portable app. |
+| Package | Best For | Description |
+| --- | --- | --- |
+| [`DynamicWallpapersSetup.exe`](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest/download/DynamicWallpapersSetup.exe) | Standard install | Self-contained bilingual installer (`简体中文` / `English`). Installs per-user to `%LOCALAPPDATA%\Programs\Dynamic Wallpapers` (no admin rights required), optionally adds shortcuts and Task Scheduler logon startup, and registers an Apps & Features uninstaller. |
+| [`DynamicWallpapers-portable.exe`](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest/download/DynamicWallpapers-portable.exe) | Single-file portable | Self-contained portable launcher. Unpacks `bin/` and `themes/` into a sibling `DynamicWallpapers-data\` folder (`bin\portable.mode`) on first run and stores all config, themes, and logs locally with zero `%APPDATA%` or Registry writes. |
+| [`DynamicWallpapers-portable.zip`](https://github.com/li-zheng-prog/dynamic-wallpapers/releases/latest/download/DynamicWallpapers-portable.zip) | Portable archive | Pre-extracted portable folder with `DynamicWallpapers.exe`, `DynamicWallpapersUI.exe`, `portable.mode`, app icon, and bundled `themes/`. |
 
-### Installer
+### Portable Directory Layout
 
-Run `DynamicWallpapersSetup.exe` and choose **简体中文** (Simplified Chinese) or
-**English**. Setup initially selects a language based on the Windows display
-language and uses the selected language for setup and the uninstaller. The app's
-language setting is independent and follows the Windows display language by default.
-The default installation directory is `%LOCALAPPDATA%\Programs\Dynamic Wallpapers`;
-administrator rights are not required. You can uninstall the app from Windows Settings.
-
-### Portable app
-
-Place `DynamicWallpapers-portable.exe` in a folder of your choice. Extract
-`themes.zip` so that the `themes` folder sits beside the executable:
+Extract `DynamicWallpapers-portable.zip` into any writable folder and run `DynamicWallpapers.exe`:
 
 ```text
-Dynamic Wallpapers/
-├── DynamicWallpapers-portable.exe
+DynamicWallpapers-portable/
+├── DynamicWallpapers.exe
+├── DynamicWallpapersUI.exe
+├── DynamicWallpapers-logo-v5.ico
+├── portable.mode
 └── themes/
     └── Big Sur Graphic/
         ├── theme.json
@@ -63,217 +75,181 @@ Dynamic Wallpapers/
         └── Big Sur Graphic_2.jpg
 ```
 
-You can also launch the app without the example theme and create your own with
-**Add theme**. The portable app stores settings in the user data directory;
-theme locations are described below.
+When `portable.mode` is present beside the executables (empty to use the current folder, or containing a relative/absolute path such as `..`) or when `DW_PORTABLE_DIR` is set, `config.ini`, `window.ini`, diagnostic logs, and user-imported themes stay completely self-contained inside the portable data directory.
 
-## Getting started
+## Getting Started
 
-1. Launch the app and select a theme, or choose **Add theme** to create one from
-   a light image and a dark image.
-2. Choose a wallpaper switching mode:
-   - **Schedule**: set **Day starts** and **Night starts**. The defaults are 06:00
-     and 18:00.
-   - **System**: follow the Windows app theme. The schedule is inactive in this mode.
-3. Enable **Switch wallpapers automatically** and choose a wallpaper position.
-4. Optionally enable startup with Windows to launch silently in the system tray.
+1. **Select or add a theme**: Launch `DynamicWallpapers.exe`, choose a theme in **Themes**, click **Add Theme** to pair a light and dark image, or drag and drop a wallpaper folder directly onto the window.
+2. **Choose a switch mode**: Open **Settings** from the floating navigation bar:
+   - **Schedule**: Set **Day Start** and **Night Start** times (defaults: `06:00` and `18:00`).
+   - **System**: Match the Windows light/dark app theme automatically.
+3. **Personalize the UI**: Under **Settings**, adjust **Appearance** (`System` / `Light` / `Dark`), **Window Material** (`Solid` / `Mica` / `Acrylic`), **Language** (`System` / `中文` / `English`), **Color Palette**, **Typography**, and **Navigation Bar** position (`Left` / `Right` / `Bottom`).
+4. **Configure background behavior**: Toggle **Auto-switch Wallpaper**, **Start with Windows**, **Minimize to Tray on Close**, or **Zero-Resident Power Saver (0 MB)** (available in **Schedule** mode).
 
-The app's **System / Light / Dark** appearance setting controls its interface
-separately from the wallpaper switching mode.
+> [!TIP]
+> Wallpaper fit/positioning (Fill, Fit, Stretch, Tile, Center, Span) automatically follows your Windows settings under **Settings → Personalization → Background** instead of overwriting them.
 
-Under **Appearance**, use the **System / Chinese / English** buttons to select
-the app language. Choose Windows typography or an installed font separately for
-Chinese and English, including in mixed text. Changes apply immediately and are
-saved for the next launch. The main window can be resized below its starting size;
-scroll to reach settings that do not fit.
+### System Tray & Manual Wallpaper Behavior
 
-### System tray
+- **System Tray**: Closing the window with **Minimize to Tray on Close** enabled exits `DynamicWallpapersUI.exe` while `DynamicWallpapers.exe` stays in the tray. Left-click the tray icon to reopen the UI; right-click for **Apply now**, **Appearance**, **Switch Mode**, **Auto-switch**, **Start with Windows**, and **Quit**.
+- **External Change Protection**: Manually switching between the active theme's own day/night images keeps that theme selected. Switching to an unrelated wallpaper waits ~1 second to confirm stability and pauses automatic overrides (`NoTheme=1`) until you pick a theme again. Transient shell failures are retried up to 3 times with backoff.
 
-By default, closing the window leaves the app running in the system tray. Click
-the tray icon to reopen it, or right-click to change settings, toggle automatic
-switching, choose **Apply now**, or **Quit**.
+## Themes & Configuration
 
-### Manual wallpaper changes and retries
+### Theme Format
 
-Switching manually between the selected theme's own images keeps that theme
-active. When you choose an unrelated wallpaper, the app waits for it to remain
-stable for about one second and confirms the change before clearing the theme
-selection. Automatic wallpaper writes pause during this check; delayed
-notifications and staggered monitor updates do not immediately clear the theme.
-
-The cleared selection persists across restarts. Select a theme again to resume
-using it. Failed or timed-out wallpaper changes are attempted at most three
-times; choose **Apply now** or select the theme again to retry.
-
-## Themes and configuration
-
-### Create and manage themes
-
-Use **Add theme** to select a light image, a dark image, and a name. The app creates
-the theme files for you. Theme names support IME input, and deleting a theme moves
-its folder to the Recycle Bin.
-
-Supported image extensions are `.jpg`, `.jpeg`, `.png`, and `.bmp`.
-
-### Theme format
-
-Each theme occupies its own folder containing images and an optional
-WinDynamicDesktop-compatible `theme.json`. The app uses one day image and one
-night image. For example, the bundled theme contains:
+Each theme lives in its own folder containing wallpaper images (`.jpg`, `.jpeg`, `.png`, `.bmp` during theme scanning; `.webp` is also accepted in the **Add Theme** file picker) and an optional WinDynamicDesktop-compatible `theme.json`:
 
 ```json
 {
   "imageFilename": "Big Sur Graphic_*.jpg",
-  "displayName": "Big Sur Graphic",
+  "imageCredits": "Apple",
   "dayImageList": [1],
   "nightImageList": [2]
 }
 ```
 
-The `*` is replaced by the image number, so this example selects
-`Big Sur Graphic_1.jpg` for daytime and `Big Sur Graphic_2.jpg` for nighttime.
-When a list contains multiple entries, only its first entry is used.
+- Supported `theme.json` fields: `imageFilename`, `displayName`, `dayImageList`, `nightImageList`, `sunriseImageList`, `sunsetImageList`.
+- Without `theme.json`, the naturally sorted first image is used for daytime and the last image for nighttime.
 
-Without `theme.json`, the first sorted image is used for daytime and the last for
-nighttime. Files are sorted by the number after the final underscore, then by
-filename; names such as `Wallpaper_1.jpg` and `Wallpaper_2.jpg` make the order
-explicit.
+### Data & Configuration Locations
 
-### File locations
+| Mode | Settings (`config.ini`) | Bundled Themes | User-Imported Themes |
+| --- | --- | --- | --- |
+| **Installed** | `%APPDATA%\Dynamic Wallpapers\config.ini` | `<InstallDir>\themes\` | `<InstallDir>\themes\` if writable; otherwise `%APPDATA%\Dynamic Wallpapers\themes\` |
+| **Portable** | `<PortableDataDir>\config.ini` | `<PortableDataDir>\themes\` | `<PortableDataDir>\themes\` |
 
-| Data | Location |
-| --- | --- |
-| Settings | `%APPDATA%\Dynamic Wallpapers\config.ini` |
-| Bundled or manually added themes | `themes\` beside the executable |
-| Themes created or imported in the app | `themes\` beside the executable when writable; otherwise `%APPDATA%\Dynamic Wallpapers\themes\`. |
+## Architecture
 
-The app also migrates settings from the legacy `%APPDATA%\TimeWall` directory and
-scans its themes directory as a fallback.
+| Component | Role | Key Implementation Details |
+| --- | --- | --- |
+| **`DynamicWallpapers.exe`** | Background Daemon, Tray Host & CLI | Pure Win32, zero-STL, `-fno-exceptions -fno-rtti` / `/GR- /EHs-c-`; uses `daemon_win32.h` with static imports limited to `KERNEL32.dll`, `USER32.dll`, and `ADVAPI32.dll`, lazy-loads `shell32`/`ole32`/`oleaut32`, and communicates with the UI over `WM_COPYDATA`. |
+| **`DynamicWallpapersUI.exe`** | Lazy-Loaded Frontend | Links `dw_core` + `dw_ui_kit` + WIC thumbnail pipeline (`thumbs.cpp`). Hosts the `Themes` library, `Settings`, `Color` sub-page, `Typography` sub-page, and continuous-corner modal dialogs. |
+| **`DynamicWallpapersSetup.exe` / `DynamicWallpapers-portable.exe`** | Packaging & Deployment | Embed both executables, shell icon, and bundled `themes/` as `RCDATA` resources via [`build/pack_setup.py`](build/pack_setup.py) (`ID 2000` manifest). |
 
-## Command-line options
+<details>
+<summary>Internal engineering &amp; startup details</summary>
 
-Run these options with the app executable. For example, in PowerShell:
+- **3-DLL Daemon Import Boundary**: Verified in CI/test scripts (`build/build.ps1`, `build/test.ps1`) using `objdump`/`dumpbin`—`DynamicWallpapers.exe` forbids static imports from graphics, DWM, DirectX, WIC, COM, Shell, Task Scheduler, C++ runtime (`libstdc++`/`vcruntime`/`msvcp` in static builds), or `Imm32` (`ImmDisableIME(-1)` is called at entry so `MSCTF.dll` is never loaded).
+- **Zero-Thread Idle Scheduler**: Uses a single `MsgWaitForMultipleObjectsEx` loop waiting on a `WaitableTimer` (Schedule mode) and a Registry `RegNotifyChangeKeyValue` event on `Personalize` (System mode).
+- **On-Demand Wallpaper Worker**: Spawns a short-lived 64 KB stack worker thread only when calling `IDesktopWallpaper` COM (`Progman` `0x052C` cross-fade notification + `SystemParametersInfoW` fallback), then tears down the thread.
+- **Efficiency Mode & Cold-Boot Fast Path**: Loads `config.ini` via single-`ReadFile` INI parsing, evaluates cached theme pairs against `HKCU\Control Panel\Desktop\WallPaper`, applies Windows 11 EcoQoS efficiency mode, trims idle Working Set (`SetProcessWorkingSetSizeEx`), and uses a pure BMP micro tray icon (zero WIC decoding in the daemon).
+
+</details>
+
+## CLI & Diagnostics
+
+Run command-line flags against `DynamicWallpapers.exe` (or `DynamicWallpapers-portable.exe`, which forwards arguments to the extracted daemon):
 
 ```powershell
-.\DynamicWallpapers-portable.exe --show
-.\DynamicWallpapers-portable.exe "--set-theme=Big Sur Graphic"
-.\DynamicWallpapers-portable.exe --apply
+.\DynamicWallpapers.exe --show
+.\DynamicWallpapers.exe "--set-theme=Big Sur Graphic"
+.\DynamicWallpapers.exe --apply
 ```
 
-### App and theme actions
+### Daemon & Theme Commands
 
-| Option | Action |
+| Option | Behavior |
 | --- | --- |
-| `--show` | Show the main window. |
-| `--apply` | Apply the current wallpaper once and exit. |
-| `--set-theme=<name>` | Select a theme; notify the running instance if one exists. |
-| `--add-theme=<folder>` | Import a theme's day and night images from a folder and open the main window. |
-| `--delete-theme=<name>` | Move a theme to the Recycle Bin and exit. |
-| `--autostart` | Start silently in the system tray. |
+| `--show` | Launch or bring `DynamicWallpapersUI.exe` to the foreground. |
+| `--apply` | Apply the current wallpaper once and exit immediately (used by Zero-Resident Power Saver tasks). |
+| `--set-theme=<name>` | Select `<name>` and apply its wallpaper (notifies a running daemon via IPC if present). |
+| `--add-theme=<folder>` | Import a theme folder non-interactively and select it (returns exit code `4` if a daemon instance is already running). |
+| `--delete-theme=<name>` | Move a theme to the Windows Recycle Bin and exit (returns exit code `4` if a daemon instance is already running). |
+| `--autostart`, `--background`, `--tray` | Start silently in the system tray without opening the UI window. |
+| `--install-autostart`, `--remove-autostart`, `--migrate-autostart` | Register, remove, or migrate Windows logon startup configuration and exit. |
+| `--uninstall` | Run the uninstaller cleanup flow. |
 
-The app normally runs as a single instance. Close it before using `--add-theme`
-or `--delete-theme`; these actions return exit code `4` if an instance is already
-running.
+<details>
+<summary>UI appearance flags, portable flags &amp; diagnostic environment variables</summary>
 
-### Appearance and diagnostics
+| Flag / Environment Variable | Target | Effect |
+| --- | --- | --- |
+| `--acrylic` / `--mica` / `--solid` (`--opaque`, `--no-acrylic`, `--self-glass`) | Daemon / UI | Override the Windows 11 window backdrop material on `DynamicWallpapersUI.exe`. |
+| `--simulate-hour=<0..23>` | Daemon / UI | Override the current hour for testing schedule transitions. |
+| `--hover-card=<index>` | Daemon / UI | Force hover state on a theme card index (UI layout/visual testing). |
+| `--add-theme-ui=<folder>` | Daemon / UI | Open `DynamicWallpapersUI.exe` directly into the **Add Theme** dialog pre-filled with `<folder>`. |
+| `--extract-only` | Portable EXE | Extract runtime files into `DynamicWallpapers-data\` and exit without launching the daemon. |
+| `DW_PORTABLE_DIR=<path>` | Daemon / UI / Portable | Override the portable data directory location. |
+| `--boot-bench` | Daemon | Run an isolated startup benchmark printing QPC stage timings (`dpi_mutex_ms`, `config_ms`, `window_ms`, `tray_ms`, `fastpath_ms`, `total_ms`) and exit. |
+| `--boot-trace` / `DW_BOOT_TRACE=1` / `BootTrace=1` | Daemon | Write cold-boot diagnostic trace events to `boot-trace.log` (path overridable via `DW_BOOT_TRACE_PATH`). |
+| `DW_FRAME_BENCH=1` | UI | Log `WM_PAINT` and `WM_SIZE` frame latency statistics on exit (optional output file via `DW_FRAME_BENCH_OUT=<path>`). |
 
-| Option | Effect |
-| --- | --- |
-| `--self-glass` | Use custom wallpaper-based blur with tint and subtle noise. |
-| `--solid` | Use a solid background without blur. |
-| `--opaque` | Use an opaque background for diagnostics. |
-| `--simulate-hour=<n>` | Override the current hour for testing. |
+</details>
 
-Live system acrylic is enabled by default where supported on Windows 11 22H2 or
-later. Windows 10 uses a solid background that follows the app appearance.
+## Building & Testing
 
-## Development
+### Prerequisites
 
-### Requirements
+- **OS**: Windows 10 or Windows 11 (x64)
+- **Compiler**: [Visual Studio / Build Tools (x64 MSVC)](https://visualstudio.microsoft.com/) *(recommended default)* or [MinGW-w64](https://winlibs.com/) (`g++`, `windres`, `objdump`, default script path `D:\mingw64\bin`)
+- **Build tools**: CMake `>= 3.21` and Ninja
+- **Python**: Python 3 with Pillow (`python -m pip install Pillow`) for icon generation (`build/make_icon.py`) and resource packing (`build/pack_setup.py`)
 
-- Windows with [MinGW-w64](https://winlibs.com/) (`g++` and `windres`).
-- Git Bash to run the build script.
-- Python 3 with Pillow for icon generation.
+### Build Release Artifacts
 
-The build script defaults to the compiler tools in `D:\mingw64\bin` and uses
-`D:\DynamicWallpapers_build` as a temporary build directory to avoid issues with
-non-ASCII source paths. Update `GXX`, `WINDRES`, and `BUILD` in
-[`build/build.sh`](build/build.sh) if your paths differ. The script recreates the
-build directory on each run.
+Build `DynamicWallpapers.exe`, `DynamicWallpapersUI.exe`, `DynamicWallpapersSetup.exe`, `DynamicWallpapers-portable.exe`, and `DynamicWallpapers-portable.zip` into `dist/`:
 
-### Build
-
-From the repository root in Git Bash:
-
-```bash
+```powershell
 python -m pip install Pillow
-bash build/build.sh
+powershell -ExecutionPolicy Bypass -File build/build.ps1 -Toolchain msvc
 ```
 
-The build produces:
+Supported `-Toolchain` values in [`build/build.ps1`](build/build.ps1):
+- `msvc` *(default)*: Self-contained MSVC x64 `/MT` build (zero VC++ Redistributable dependency).
+- `msvc-md`: MSVC x64 linking `DynamicWallpapers.exe` with `/MD` for minimal daemon size (requires VC++ 2015–2022 Redistributable).
+- `mingw`: Static MinGW-w64 build (also available via Git Bash: `bash build/build.sh`).
 
-```text
-dist/
-├── DynamicWallpapers-portable.exe
-├── DynamicWallpapersSetup.exe
-└── themes/
-```
+Standard [`CMakePresets.json`](CMakePresets.json) presets (`msvc-release`, `msvc-daemon-md`, `mingw-release`) are also provided for IDE and direct `cmake --preset` workflows.
 
-The app, installer, and Windows shortcuts share artwork generated from
-`logo.png`, an opaque 1024 x 1024 master centered on the original black-and-white
-mark. The Windows exports add a continuous rounded-square mask, including the
-16 px tray icon and both title-bar images. When replacing the artwork, bump
-the installed icon filename in `src/shell_identity.h` and `build/build.sh` so
-Windows loads the new version instead of reusing a cached icon.
+> [!TIP]
+> For optimal cold-boot performance at Windows logon, install to a pure-ASCII path on the system SSD (default `%LOCALAPPDATA%\Programs\Dynamic Wallpapers`). When distributing builds publicly, Authenticode-signing the release executables prevents Windows Defender heuristic cold-boot scanning delays.
 
-The installer embeds the application and repository themes. The installer,
-portable executable, and `themes.zip` are tracked in Git under `dist/`.
-Additional generated files, including the `dist/themes/` directory, are ignored.
+### Run Regression Tests & Benchmarks
 
-### Run regression tests
-
-Run the suite in a Windows desktop session with real Direct3D and Windows Imaging
-Component (WIC) support:
+Run the full CMake + Ninja test suite, PE import table audit, 120-step resize/maximize `WM_PAINT` latency benchmark (`P95 < 6.0 ms`), and 5-run `--autostart --boot-bench` suite (`median < 30.0 ms`):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build/test.ps1
+powershell -ExecutionPolicy Bypass -File build/test.ps1 -Toolchain msvc
 ```
 
-If the compiler is installed elsewhere, pass its path:
+Pass `-Toolchain mingw` (with optional `-Compiler "C:\mingw64\bin\g++.exe"`) or `-Toolchain msvc-md` to verify other toolchains. All tests run in an isolated staging directory without modifying your real wallpaper, `config.ini`, or scheduled tasks.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File build/test.ps1 -Compiler "C:\mingw64\bin\g++.exe"
-```
+<details>
+<summary>Automated test targets (7 suites in <code>tests/</code>)</summary>
 
-The suite builds a separate test executable in a temporary directory. It covers:
-
-- Wallpaper deduplication, delayed and staggered monitor updates, rapid reversals,
-  external-change confirmation, and bounded retries.
-- Deferred graphics initialization, DPI buffer reuse, native minimize and restore,
-  and window placement.
-- Asynchronous thumbnail cancellation and shutdown.
-
-Wallpaper writes, configuration saves, and startup registry writes are stubbed
-during testing.
-
-### Repository layout
-
-| Directory | Purpose |
+| Target | Coverage |
 | --- | --- |
-| [`src/`](src/) | Windows application and custom Direct2D interface. |
-| [`setup/`](setup/) | Installer with its payload embedded as RCDATA resources. |
-| [`build/`](build/) | Build, icon generation, payload packaging, and test scripts. |
-| [`dist/`](dist/) | Installer, portable executable, and example theme archive. |
-| [`tests/`](tests/) | Startup, rendering, and wallpaper regression tests. |
-| [`themes/`](themes/) | Example themes distributed with the installer. |
+| `core_tests` | Single-`ReadFile` INI parsing (UTF-16 LE/BE, UTF-8, ANSI), `[TimeWall]` migration, `ResolveFastThemePair`, and `WM_COPYDATA` codec. |
+| `m2_tests` | Task Scheduler COM registration (`PT0S` delay, `ExecutionTimeLimit=PT0S`, battery flags), legacy `Run` cleanup, Registry fallback, and live daemon `--boot-bench`. |
+| `ui_kit_smoke` | OKLCH Material You palette neutrality (`R == G == B` dark surfaces), Apple Squircle geometry, QPC spring physics, font catalog, and GDI+ rendering smoke. |
+| `m4_tests` | Frameless `WM_NCCALCSIZE` / `WM_NCHITTEST` invariants, 120-step resize + 10x maximize/restore latency benchmark (`WM_PAINT P95 < 6.0 ms`), dual-slot `ThumbLoader`, and `DynamicWallpapersUI.exe` `DW_FRAME_BENCH=1` IPC smoke. |
+| `m6_tests` | Setup payload manifest validation, dual-process install detection, Task Scheduler setup logic, and uninstall cleanup command generation. |
+| `startup_tests` | `WallpaperTracker` state machine, async generation guard, `ImmersiveColorSet` deduplication, delayed multi-monitor confirmation, external wallpaper protection, WIC thumbnails, localization, and Shell AUMID relaunch identity. |
+| `ipc_autostart_tests` | Fast INI edge cases, theme cache consistency, bidirectional Daemon ↔ UI `WM_COPYDATA` IPC, Task Scheduler idempotency, `TextEditState` IME composition, `ThemeNameValid`, and `Settings` → `Palette` → `Fonts` sub-page regression. |
 
-## License and acknowledgments
+</details>
 
-The code is released under the [MIT License](LICENSE).
+## Project Structure
 
-The wallpaper images in `themes/Big Sur Graphic/` are copyrighted by Apple and
-are included as examples for personal use and demonstration. Consider the
-applicable image rights before redistributing an installer containing them.
+| Path | Description |
+| --- | --- |
+| [`CMakeLists.txt`](CMakeLists.txt) | Root CMake build definition (`dw_core`, `dw_ui_kit`, `DynamicWallpapers`, `DynamicWallpapersUI`, `DynamicWallpapersSetup`, `DynamicWallpapersPortable`, and 7 test targets). |
+| [`CMakePresets.json`](CMakePresets.json) | Configure and build presets (`msvc-release`, `msvc-daemon-md`, `mingw-release`). |
+| [`src/`](src/) | Daemon (`daemon_main.cpp`, `daemon_win32.h`), shared core (`core.*`, `ipc.*`, `autostart.*`, `wallpaper_state.h`), and frontend UI (`ui_main.cpp`, `ui_app.*`, `ui_themes_page.cpp`, `ui_settings_page.cpp`, `ui_dialogs.*`, `thumbs.*`). |
+| [`src/ui_kit/`](src/ui_kit/) | Custom UI design system (`apple_corners.h`, `material_theme.*`, `font_catalog.*`, `pixel_draw.*`, `pixel_dialog.*`, `spring_anim.h`). |
+| [`setup/`](setup/) | Windows installer (`setup.cpp`, `setup_logic.h`) and single-file portable launcher (`portable_launcher.cpp`). |
+| [`build/`](build/) | Build scripts (`build.ps1`, `build.sh`), icon & payload scripts (`make_icon.py`, `pack_setup.py`), and test runner (`test.ps1`). |
+| [`tests/`](tests/) | Automated unit, integration, and latency benchmark suites. |
+| [`themes/`](themes/) | Bundled sample dynamic wallpaper theme (`Big Sur Graphic`). |
+| [`dist/`](dist/) | Packaged release artifacts (`DynamicWallpapersSetup.exe`, `DynamicWallpapers-portable.exe`, `DynamicWallpapers-portable.zip`, `DynamicWallpapers-portable/`). |
 
-Thanks to [WinDynamicDesktop](https://github.com/t1m0thyj/WinDynamicDesktop) for the
-theme format and the approach to wallpaper switching.
+## Contributing
+
+Contributions, bug reports, and pull requests are welcome! Before opening a PR, please run the full test and PE audit suite via `build/test.ps1` and verify that `DynamicWallpapers.exe` maintains its 3-DLL import boundary (`KERNEL32.dll`, `USER32.dll`, `ADVAPI32.dll`).
+
+## License & Acknowledgments
+
+- Source code is licensed under the [MIT License](LICENSE).
+- Sample wallpaper images in `themes/Big Sur Graphic/` are copyrighted by Apple and included solely for demonstration and personal use; review applicable rights before redistributing installers containing third-party artwork.
+- Inspired by [WinDynamicDesktop](https://github.com/t1m0thyj/WinDynamicDesktop) for the `theme.json` schema and Windows wallpaper transition approach.

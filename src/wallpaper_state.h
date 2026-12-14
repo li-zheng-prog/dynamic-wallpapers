@@ -33,6 +33,8 @@ struct WallpaperTracker {
     static constexpr ULONGLONG settleMs = 5000;
     static constexpr ULONGLONG confirmMs = 1000;
     static constexpr unsigned maxAttempts = 3;
+    static constexpr unsigned maxReadRetries = 5;
+    static constexpr DWORD readRetryBackoffMs[maxReadRetries] = {300, 600, 1200, 2400, 4000};
     enum class Result { None, Confirmed, TimedOut, External };
 
     WallpaperSnapshot observed, before, candidate;
@@ -40,6 +42,7 @@ struct WallpaperTracker {
     int style = -1;
     ULONGLONG generation = 0, started = 0, candidateSince = 0;
     unsigned attempts = 0;
+    unsigned readFailStreak = 0;
     bool pending = false, awaitingConfirmation = false, readFailed = false, inconclusive = false;
     std::vector<std::pair<std::wstring, ULONGLONG>> recentTargets;
 
@@ -65,8 +68,17 @@ struct WallpaperTracker {
         return true;
     }
 
+    bool HasBaseline() const { return !observed.empty(); }
+    bool NeedsReadRetry() const {
+        return readFailed && readFailStreak > 0 && readFailStreak <= maxReadRetries;
+    }
     bool Blocked() const { return readFailed || inconclusive || !candidate.empty(); }
-    bool NeedsPoll() const { return pending || !candidate.empty(); }
+    bool NeedsPoll() const { return pending || !candidate.empty() || NeedsReadRetry(); }
+    DWORD PollIntervalMs() const {
+        if (pending || !candidate.empty()) return 500;
+        if (NeedsReadRetry()) return readRetryBackoffMs[readFailStreak - 1];
+        return 0;
+    }
     bool SameRequest(const std::wstring& image, int position) const {
         return style == position && SameWallpaperPath(target, image);
     }
@@ -79,13 +91,26 @@ struct WallpaperTracker {
         // may commit a result or resume automatic work for the new selection.
         ++generation;
         observed.clear(); before.clear(); candidate.clear(); target.clear();
-        style = -1; attempts = 0;
+        style = -1; attempts = 0; readFailStreak = 0;
         pending = awaitingConfirmation = readFailed = inconclusive = false;
     }
 
     void ReadFailed() {
-        readFailed = true;
         candidate.clear(); // A failed sample cannot count as continuous confirmation.
+        if (!HasBaseline()) {
+            // Cold-boot / pre-Explorer transient COM read failure: never deadlock automatic apply.
+            readFailed = false;
+            readFailStreak = 0;
+            return;
+        }
+        ++readFailStreak;
+        if (readFailStreak > maxReadRetries) {
+            // Exhausted backoff retries: clear stale deadlock state so future events can recover.
+            readFailed = false;
+            readFailStreak = 0;
+        } else {
+            readFailed = true;
+        }
     }
 
     ULONGLONG Begin(const std::wstring& image, int position, ULONGLONG now) {
@@ -111,6 +136,7 @@ struct WallpaperTracker {
                    const std::wstring& night, ULONGLONG now) {
         if (current.empty()) { ReadFailed(); return Result::None; }
         readFailed = false;
+        readFailStreak = 0;
         inconclusive = false;
         recentTargets.erase(std::remove_if(recentTargets.begin(), recentTargets.end(),
             [now](const auto& entry) { return entry.second <= now; }), recentTargets.end());

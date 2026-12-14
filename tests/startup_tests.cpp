@@ -1,62 +1,423 @@
-// Exercise the real UI state machine with system-setting writes replaced by fakes.
-#define ApplyWallpaper TestApplyWallpaper
-#define SaveConfig TestSaveConfig
-#define SetAutoStart TestSetAutoStart
-#define ReadWallpaperSnapshot TestReadWallpaperSnapshot
-#define SystemUsesDarkMode TestSystemUsesDarkMode
-#define wWinMain UnusedApplicationEntry
-#include "../src/main.cpp"
-#undef ApplyWallpaper
-#undef SaveConfig
-#undef SetAutoStart
-#undef ReadWallpaperSnapshot
-#undef SystemUsesDarkMode
-#undef wWinMain
+// ============================================================================
+// startup_tests.cpp - Migrated M7 regression suite for dual-process daemon,
+// WallpaperTracker, WIC ThumbLoader, Localization, and Shell identity.
+//
+// All system writes (wallpaper, config.ini, autostart, tray/UI launch) are
+// replaced by thread-safe in-memory fakes; real user state is untouched.
+// ============================================================================
+#define DW_DAEMON_UNIT_TEST
+#include "../src/daemon_main.cpp"
+
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
-static int checks = 0, applyCalls = 0;
-static bool applySucceeds = true;
-static bool deferApply = false;
-static std::function<void()> duringApply;
-static std::function<void()> duringRead;
-static std::wstring lastImage;
-static int lastStyle = -1;
-static bool snapshotAvailable = true, appDark = false;
-static Config savedConfig;
-static std::vector<std::pair<std::wstring, std::wstring>> wallpaper = {{L"monitor-a", L"initial.jpg"}};
+#include "core.h"
+#include "install_locale.h"
+#include "ipc.h"
+#include "shell_identity.h"
+#include "thumbs.h"
+#include "wallpaper_state.h"
 
-static void Check(bool condition, const char* name) {
-    ++checks;
-    if (!condition) { std::fprintf(stderr, "FAIL: %s\n", name); std::exit(1); }
+namespace {
+
+int g_checks = 0;
+std::mutex g_fakeMutex;
+
+int g_applyCalls = 0;
+bool g_applySucceeds = true;
+bool g_deferApply = false;
+std::function<void()> g_duringApply;
+std::function<void()> g_duringRead;
+std::wstring g_lastImage;
+int g_lastStyle = -1;
+bool g_snapshotAvailable = true;
+int g_readSnapshotCalls = 0;
+bool g_appDark = false;
+bool g_useDualKeyFake = false;
+bool g_fakeHasApps = true;
+DWORD g_fakeAppsLight = 1;
+bool g_fakeHasSys = true;
+DWORD g_fakeSysLight = 1;
+int g_uiSyncCount = 0;
+int g_uiLaunchCount = 0;
+std::wstring g_lastUiLaunchArgs;
+int g_trayAddCalls = 0;
+int g_trayFailCount = 0;
+bool g_shellReady = true;
+int g_shellReadyChecks = 0;
+int g_shellReadyAfterChecks = 0;
+bool g_fastTestBackoff = true;
+DWORD g_customBackoffMs = 0;
+bool g_fullscreenActive = false;
+Config g_diskConfig{};
+Config g_savedConfig{};
+std::vector<ThemeInfo> g_fakeThemes;
+std::vector<std::pair<std::wstring, std::wstring>> g_wallpaper = {{L"monitor-a", L"initial.jpg"}};
+std::wstring g_currentWallpaperReg;
+
+void Check(bool condition, const char* name) {
+    ++g_checks;
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", name);
+        std::fflush(stderr);
+        std::exit(1);
+    }
 }
 
-bool TestApplyWallpaper(const std::wstring& image, int style) {
-    ++applyCalls;
-    lastImage = image;
-    lastStyle = style;
-    if (duringApply) duringApply();
-    if (applySucceeds && !deferApply) for (auto& monitor : wallpaper) monitor.second = image;
-    return applySucceeds;
+void ResetFakeEnv() {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    g_applyCalls = 0;
+    g_applySucceeds = true;
+    g_deferApply = false;
+    g_duringApply = {};
+    g_duringRead = {};
+    g_lastImage.clear();
+    g_lastStyle = -1;
+    g_snapshotAvailable = true;
+    g_readSnapshotCalls = 0;
+    g_appDark = false;
+    g_useDualKeyFake = false;
+    g_fakeHasApps = true;
+    g_fakeAppsLight = 1;
+    g_fakeHasSys = true;
+    g_fakeSysLight = 1;
+    g_uiSyncCount = 0;
+    g_uiLaunchCount = 0;
+    g_lastUiLaunchArgs.clear();
+    g_trayAddCalls = 0;
+    g_trayFailCount = 0;
+    g_shellReady = true;
+    g_shellReadyChecks = 0;
+    g_shellReadyAfterChecks = 0;
+    g_fastTestBackoff = true;
+    g_customBackoffMs = 0;
+    g_fullscreenActive = false;
+    g_diskConfig = Config{};
+    g_savedConfig = Config{};
+    g_fakeThemes.clear();
+    g_wallpaper = {{L"monitor-a", L"initial.jpg"}};
+    g_currentWallpaperReg.clear();
 }
-void TestSaveConfig(const Config& config) { savedConfig = config; }
-void TestSetAutoStart(bool) {}
-bool TestReadWallpaperSnapshot(std::vector<std::pair<std::wstring, std::wstring>>& out) {
-    if (duringRead) duringRead();
-    if (!snapshotAvailable) return false;
-    out = wallpaper;
+
+void PumpDaemonMessages(int maxLoops = 40) {
+    MSG msg{};
+    for (int i = 0; i < maxLoops && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+void WaitForDaemonApplyDone(ULONGLONG timeoutMs = 3000) {
+    PumpDaemonMessages(20);
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    while (g_daemon.applyingWallpaper && GetTickCount64() < deadline) {
+        PumpDaemonMessages(20);
+        if (g_daemon.applyingWallpaper) Sleep(5);
+    }
+    PumpDaemonMessages(20);
+    Check(!g_daemon.applyingWallpaper, "async wallpaper apply worker settled within timeout");
+}
+
+struct TempDirGuard {
+    std::wstring path;
+    std::vector<std::wstring> files;
+
+    ~TempDirGuard() {
+        for (const auto& f : files) {
+            DeleteFileW(f.c_str());
+        }
+        if (!path.empty()) {
+            RemoveDirectoryW(path.c_str());
+        }
+    }
+};
+
+std::wstring CreateTempFixtureDir() {
+    wchar_t base[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, base);
+    std::wstring dir = std::wstring(base) + L"dw_startup_test_" +
+                       std::to_wstring(GetCurrentProcessId()) + L"_" +
+                       std::to_wstring(GetTickCount64());
+    Check(CreateDirectoryW(dir.c_str(), nullptr) != FALSE, "create startup test temp dir");
+    return dir;
+}
+
+void TouchDummyFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(h != INVALID_HANDLE_VALUE, "create dummy theme image file");
+    const char bytes[] = "DW";
+    DWORD written = 0;
+    WriteFile(h, bytes, 2, &written, nullptr);
+    CloseHandle(h);
+}
+
+void CopyConfigToDw(const Config& src, dwd::DwConfig& dst) {
+    dst.resetDefaults();
+    dst.theme.assign(src.theme.c_str());
+    dst.noTheme = src.noTheme;
+    dst.dayStart = src.dayStart;
+    dst.nightStart = src.nightStart;
+    dst.autoSwitch = src.autoSwitch;
+    dst.switchMode = src.switchMode;
+    dst.startOnBoot = src.startOnBoot;
+    dst.minimizeToTray = src.minimizeToTray;
+    dst.wallpaperStyle = src.wallpaperStyle;
+    dst.appearance = src.appearance;
+    dst.backdropMode = src.backdropMode;
+    dst.language.assign(AppLanguageTag(src.language));
+    dst.accentIndex = src.accentIndex;
+    dst.railPosition = src.railPosition;
+    dst.cachedThemeName.assign(src.cachedThemeName.c_str());
+    dst.cachedDayImage.assign(src.cachedDayImage.c_str());
+    dst.cachedNightImage.assign(src.cachedNightImage.c_str());
+    dst.bootTrace = src.bootTrace;
+}
+
+void CopyDwToConfig(const dwd::DwConfig& src, Config& dst) {
+    dst.theme = src.theme.c_str();
+    dst.noTheme = src.noTheme;
+    dst.dayStart = src.dayStart;
+    dst.nightStart = src.nightStart;
+    dst.autoSwitch = src.autoSwitch;
+    dst.switchMode = src.switchMode;
+    dst.startOnBoot = src.startOnBoot;
+    dst.minimizeToTray = src.minimizeToTray;
+    dst.wallpaperStyle = src.wallpaperStyle;
+    dst.appearance = src.appearance;
+    dst.backdropMode = src.backdropMode;
+    dst.language = ParseAppLanguage(src.language.c_str());
+    dst.accentIndex = src.accentIndex;
+    dst.railPosition = src.railPosition;
+    dst.cachedThemeName = src.cachedThemeName.c_str();
+    dst.cachedDayImage = src.cachedDayImage.c_str();
+    dst.cachedNightImage = src.cachedNightImage.c_str();
+    dst.bootTrace = src.bootTrace;
+}
+
+void ResetDaemonState(const Config& cfg = Config{}, int simHour = -1) {
+    if (g_daemon.applyingWallpaper) {
+        WaitForDaemonApplyDone();
+    }
+    CancelFullscreenDeferral();
+    CopyConfigToDw(cfg, g_daemon.cfg);
+    g_daemon.simulateHour = simHour;
+    g_daemon.wallpaper.ResetSelection();
+    g_daemon.activeDayImg.clear();
+    g_daemon.activeNightImg.clear();
+    g_daemon.appliedImage.clear();
+    g_daemon.appliedStyle = -1;
+    g_daemon.readingWallpaper = false;
+    g_daemon.applyingWallpaper = false;
+    g_daemon.recheckAfterApply = false;
+    g_daemon.processStartTick = 0;
+    g_daemon.lastApplyTick = 0;
+    g_daemon.lastAppsLight = -1;
+    g_daemon.lastSysLight = -1;
+    g_daemon.hasLastThemePair = false;
+    g_daemon.lastResolvedDark = false;
+    g_daemon.warmupDone = false;
+    if (g_daemon.applyLockInit) {
+        EnterCriticalSection(&g_daemon.applyLock);
+        g_daemon.postApplySnapshot.clear();
+        g_daemon.hasPostApplySnapshot = false;
+        g_daemon.postApplySnapshotGen = 0;
+        g_daemon.pendingSnapshotRead = false;
+        g_daemon.asyncSnapshot.clear();
+        g_daemon.asyncSnapshotOk = false;
+        g_daemon.asyncSnapshotGen = 0;
+        g_daemon.asyncSnapshotFollowApply = false;
+        LeaveCriticalSection(&g_daemon.applyLock);
+    }
+    g_daemon.trayAdded = false;
+    g_daemon.trayRetryAttempt = 0;
+    g_daemon.trayRetryStartedMs = 0;
+    if (g_daemon.hwnd && g_daemon.trayRetryTimerActive) {
+        KillTimer(g_daemon.hwnd, kTimerTrayRetry);
+        g_daemon.trayRetryTimerActive = false;
+    }
+    EnterCriticalSection(&g_daemon.ipcLock);
+    g_daemon.pendingIpc.clear();
+    LeaveCriticalSection(&g_daemon.ipcLock);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Fakes linked into daemon_main.cpp under DW_DAEMON_UNIT_TEST
+// ---------------------------------------------------------------------------
+bool TestDaemonSystemUsesDarkMode() {
+    bool useDual = false;
+    bool hasApps = false;
+    bool hasSys = false;
+    DWORD appsLight = 1;
+    DWORD sysLight = 1;
+    bool simpleDark = false;
+    {
+        std::lock_guard<std::mutex> lock(g_fakeMutex);
+        useDual = g_useDualKeyFake;
+        hasApps = g_fakeHasApps;
+        appsLight = g_fakeAppsLight;
+        hasSys = g_fakeHasSys;
+        sysLight = g_fakeSysLight;
+        simpleDark = g_appDark;
+    }
+    if (useDual) {
+        return ResolveDualKeyDarkMode(hasApps, appsLight, hasSys, sysLight);
+    }
+    return simpleDark;
+}
+
+void TestDaemonNotifyUiStateSync() {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    ++g_uiSyncCount;
+}
+
+bool TestDaemonLaunchOrShowUi(const wchar_t* extraArgs) {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    ++g_uiLaunchCount;
+    g_lastUiLaunchArgs = extraArgs ? extraArgs : L"";
+    return true;
+}
+
+bool TestDaemonTryAddTrayIcon() {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    ++g_trayAddCalls;
+    if (g_trayFailCount > 0) {
+        --g_trayFailCount;
+        return false;
+    }
+    return true;
+}
+
+bool TestDaemonIsDesktopShellReady() {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    ++g_shellReadyChecks;
+    if (g_shellReadyAfterChecks > 0) {
+        return g_shellReadyChecks >= g_shellReadyAfterChecks;
+    }
+    return g_shellReady;
+}
+
+DWORD TestDaemonApplyBackoffMs(size_t attempt) {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    if (g_customBackoffMs > 0) return attempt == 0 ? 0 : g_customBackoffMs;
+    if (g_fastTestBackoff) return attempt == 0 ? 0 : 10;
+    return (attempt < kColdBootApplyAttemptCount)
+               ? kColdBootApplyBackoffMs[attempt]
+               : kColdBootApplyBackoffMs[kColdBootApplyAttemptCount - 1];
+}
+
+bool TestDaemonIsFullscreenActive() {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    return g_fullscreenActive;
+}
+
+void TestDaemonLoadConfig(dwd::DwConfig& out) {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    CopyConfigToDw(g_diskConfig, out);
+}
+
+void TestDaemonSaveConfig(const dwd::DwConfig& config) {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    CopyDwToConfig(config, g_savedConfig);
+    g_diskConfig = g_savedConfig;
+}
+
+bool TestDaemonApplyWallpaper(const wchar_t* image, int style) {
+    std::function<void()> cb;
+    bool ok = false;
+    const std::wstring imgStr = image ? image : L"";
+    {
+        std::lock_guard<std::mutex> lock(g_fakeMutex);
+        ++g_applyCalls;
+        g_lastImage = imgStr;
+        g_lastStyle = style;
+        cb = g_duringApply;
+        ok = g_applySucceeds;
+        if (g_applySucceeds && !g_deferApply) {
+            for (auto& monitor : g_wallpaper) {
+                monitor.second = imgStr;
+            }
+            g_currentWallpaperReg = imgStr;
+        }
+    }
+    if (cb) cb();
+    return ok;
+}
+
+bool TestDaemonReadWallpaperSnapshot(dwd::DwArray<dwd::DwMonitorWallpaper>& out) {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(g_fakeMutex);
+        ++g_readSnapshotCalls;
+        cb = g_duringRead;
+    }
+    if (cb) cb();
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    if (!g_snapshotAvailable) return false;
+    out.clear();
+    for (const auto& kv : g_wallpaper) {
+        dwd::DwMonitorWallpaper item;
+        item.monitor.assign(kv.first.c_str());
+        item.image.assign(kv.second.c_str());
+        out.pushBackMove(item);
+    }
     return !out.empty();
 }
-bool TestSystemUsesDarkMode() { return appDark; }
 
-static void TestWallpaperTracker() {
+dwd::DwStr TestDaemonCurrentWallpaperPath() {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    return dwd::DwStr(g_currentWallpaperReg.c_str());
+}
+
+void TestDaemonScanThemes(dwd::DwArray<dwd::DwThemeInfo>& out) {
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    out.clear();
+    for (const auto& t : g_fakeThemes) {
+        dwd::DwThemeInfo dt;
+        dt.name.assign(t.name.c_str());
+        dt.folder.assign(t.folder.c_str());
+        dt.dayImage.assign(t.dayImage.c_str());
+        dt.nightImage.assign(t.nightImage.c_str());
+        out.pushBackMove(dt);
+    }
+}
+
+bool TestDaemonResolveFastThemePair(const dwd::DwConfig& cfg, dwd::DwStr& dayImg, dwd::DwStr& nightImg) {
+    dayImg.clear();
+    nightImg.clear();
+    if (cfg.noTheme || cfg.theme.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_fakeMutex);
+    for (const auto& t : g_fakeThemes) {
+        if (_wcsicmp(t.name.c_str(), cfg.theme.c_str()) == 0) {
+            dayImg.assign(t.dayImage.c_str());
+            nightImg.assign(t.nightImage.c_str());
+            return !dayImg.empty() && !nightImg.empty();
+        }
+    }
+    return false;
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 1. WallpaperTracker state machine (all original invariants preserved verbatim)
+// ---------------------------------------------------------------------------
+void TestWallpaperTracker() {
     using Result = WallpaperTracker::Result;
     const std::wstring day = L"C:\\Themes\\day.jpg", night = L"C:\\Themes\\night.jpg";
     Check(SameWallpaperPath(day, L"c:/Themes/sub/../DAY.jpg"), "canonical full path comparison");
     Check(SameWallpaperPath(day, L"\\\\?\\C:\\Themes\\day.jpg"), "extended path comparison");
     Check(!SameWallpaperPath(day, L"C:\\Other\\day.jpg"), "same filename elsewhere is external");
     Check(!SameWallpaperPath(day, L""), "empty path is distinct from a theme image");
+
     WallpaperTracker tracker;
     WallpaperSnapshot current = {{L"a", day}, {L"b", day}};
     auto observe = [&](ULONGLONG now) { return tracker.Observe(current, day, night, now); };
@@ -145,581 +506,690 @@ static void TestWallpaperTracker() {
     std::puts("PASS: delayed writes, rapid reversal, stable external confirmation, topology and bounded retries");
 }
 
-static void TestWallpaperState() {
-    g_app.cfg = Config{};
-    g_app.simulateHour = 12;
+// ---------------------------------------------------------------------------
+// 2. Daemon ApplyCurrent, deduplication, reentrancy, and async generation guard
+// ---------------------------------------------------------------------------
+void TestDaemonWallpaperState(const std::wstring& tmpDir) {
+    ResetFakeEnv();
+    const std::wstring dayImg = JoinPath(tmpDir, L"state_day.jpg");
+    const std::wstring nightImg = JoinPath(tmpDir, L"state_night.jpg");
+    TouchDummyFile(dayImg);
+    TouchDummyFile(nightImg);
+
     ThemeInfo theme;
     theme.name = L"Test";
-    theme.dayImage = L"day.jpg";
-    theme.nightImage = L"night.jpg";
-    g_app.themes = {theme};
-    ApplyCurrent(true);
-    Check(applyCalls == 1 && lastImage == theme.dayImage, "initial wallpaper");
-    SendMessageW(g_app.hwnd, WM_TIMER, TM_TICK, 0);
-    Check(applyCalls == 1, "first scheduler tick skips successful wallpaper");
-    ApplyCurrent(true);
-    Check(applyCalls == 2, "explicit apply bypasses cache");
-    applySucceeds = false;
-    ApplyCurrent(true);
-    Check(applyCalls == 3 && g_app.appliedImage.empty(), "failed force clears cache");
-    ApplyCurrent(false);
-    Check(applyCalls == 4, "failed apply is retried");
-    applySucceeds = true;
-    ApplyCurrent(false);
-    ApplyCurrent(false);
-    Check(applyCalls == 5, "retry success restores cache");
-    g_app.cfg.wallpaperStyle = 3;
-    ApplyCurrent(false);
-    Check(applyCalls == 6 && lastStyle == 3, "style change invalidates cache");
-    g_app.cfg.autoSwitch = false;
-    g_app.simulateHour = 23;
-    ApplyCurrent(false);
-    Check(applyCalls == 6, "disabled auto switch skips schedule");
-    ApplyCurrent(true);
-    Check(applyCalls == 7 && lastImage == theme.nightImage, "manual night while paused");
-    g_app.cfg.autoSwitch = true;
-    g_app.simulateHour = 12;
-    duringApply = [] { ApplyCurrent(false); };
-    ApplyCurrent(false);
-    Check(applyCalls == 8 && !g_app.applyingWallpaper, "nested broadcast cannot reenter apply");
-    duringApply = [] {
-        g_app.themes.clear();
-        g_app.cfg.wallpaperStyle = 2;
+    theme.folder = tmpDir;
+    theme.dayImage = dayImg;
+    theme.nightImage = nightImg;
+    g_fakeThemes = {theme};
+
+    Config cfg{};
+    cfg.theme = L"Test";
+    ResetDaemonState(cfg, 12);
+
+    ApplyCurrent(true, false, true);
+    Check(g_applyCalls == 1 && g_lastImage == dayImg, "initial wallpaper applied");
+
+    ApplyCurrent(false, false, true);
+    Check(g_applyCalls == 1, "unchanged wallpaper deduplicated");
+
+    ApplyCurrent(true, true, true);
+    Check(g_applyCalls == 2, "explicit apply bypasses deduplication cache");
+
+    g_applySucceeds = false;
+    ApplyCurrent(true, true, true);
+    Check(g_applyCalls == 3 && g_daemon.appliedImage.empty(), "failed force clears cache");
+    ApplyCurrent(false, false, true);
+    Check(g_applyCalls == 4, "failed apply is retried");
+
+    g_applySucceeds = true;
+    ApplyCurrent(false, false, true);
+    ApplyCurrent(false, false, true);
+    Check(g_applyCalls == 5, "retry success restores cache");
+
+    g_daemon.cfg.wallpaperStyle = 3;
+    ApplyCurrent(false, false, true);
+    Check(g_applyCalls == 6 && g_lastStyle == 3, "style change invalidates cache");
+
+    g_daemon.cfg.autoSwitch = false;
+    g_daemon.simulateHour = 23;
+    ApplyCurrent(false, false, true);
+    Check(g_applyCalls == 6, "disabled auto switch skips schedule");
+
+    ApplyCurrent(true, false, true);
+    Check(g_applyCalls == 7 && g_lastImage == nightImg, "manual force applies night while paused");
+
+    g_daemon.cfg.autoSwitch = true;
+    g_daemon.simulateHour = 12;
+    g_duringApply = [] { ApplyCurrent(false, false, true); };
+    ApplyCurrent(false, false, true);
+    Check(g_applyCalls == 8 && !g_daemon.applyingWallpaper, "nested call cannot reenter ApplyCurrent");
+
+    g_duringApply = [&]() {
+        g_fakeThemes.clear();
+        g_daemon.cfg.wallpaperStyle = 2;
     };
-    ApplyCurrent(true);
-    Check(applyCalls == 9 && g_app.wallpaper.target == theme.dayImage &&
-          g_app.wallpaper.style == 3, "request records applied values across nested changes");
-    duringApply = {};
-    ApplyCurrent(true);
-    Check(applyCalls == 9, "empty theme list is safe");
-    std::puts("PASS: wallpaper deduplication, retries, schedule, reentrancy");
+    ApplyCurrent(true, true, true);
+    Check(g_applyCalls == 9 && g_daemon.wallpaper.target.equals(dayImg.c_str()) && g_daemon.wallpaper.style == 3,
+          "request records applied values across nested config changes");
+
+    g_duringApply = {};
+    g_fakeThemes.clear();
+    g_daemon.activeDayImg.clear();
+    g_daemon.activeNightImg.clear();
+    dwd::ClearThemeCache(g_daemon.cfg);
+    ApplyCurrent(true, true, true);
+    Check(g_applyCalls == 9, "empty theme list is safe");
+
+    // Verify kApplyAsyncDoneMsg generation guard (stale completion cannot clear active applyingWallpaper).
+    g_fakeThemes = {theme};
+    g_daemon.cfg.theme = L"Test";
+    g_daemon.cfg.wallpaperStyle = 4;
+    const ULONGLONG gen1 = g_daemon.wallpaper.Begin(dayImg.c_str(), 4, GetTickCount64());
+    const ULONGLONG gen2 = g_daemon.wallpaper.Begin(nightImg.c_str(), 4, GetTickCount64() + 1);
+    g_daemon.applyingWallpaper = true;
+    SendMessageW(g_daemon.hwnd, kApplyAsyncDoneMsg, 1, static_cast<LPARAM>(gen1));
+    Check(g_daemon.applyingWallpaper && g_daemon.wallpaper.generation == gen2,
+          "stale kApplyAsyncDoneMsg does not clear in-flight newer generation");
+    g_daemon.applyingWallpaper = false;
+    g_daemon.wallpaper.ResetSelection();
+
+    DeleteFileW(dayImg.c_str());
+    DeleteFileW(nightImg.c_str());
+    std::puts("PASS: daemon wallpaper deduplication, retries, schedule, reentrancy, and async generation guard");
 }
 
-static void TestDelayedWallpaper() {
-    g_app.cfg = Config{};
-    g_app.cfg.theme = L"Test";
-    g_app.cfg.switchMode = 1;
-    g_app.selIdx = 0;
-    g_app.glass = false;
+// ---------------------------------------------------------------------------
+// 3. Delayed confirmation, follow-system mode, external changes & IPC recovery
+// ---------------------------------------------------------------------------
+void TestDaemonDelayedAndExternalWallpaper(const std::wstring& tmpDir) {
+    ResetFakeEnv();
+    const std::wstring dayImg = JoinPath(tmpDir, L"delay_day.jpg");
+    const std::wstring nightImg = JoinPath(tmpDir, L"delay_night.jpg");
+    const std::wstring newDayImg = JoinPath(tmpDir, L"new_day.jpg");
+    const std::wstring newNightImg = JoinPath(tmpDir, L"new_night.jpg");
+    TouchDummyFile(dayImg);
+    TouchDummyFile(nightImg);
+    TouchDummyFile(newDayImg);
+    TouchDummyFile(newNightImg);
+
     ThemeInfo theme;
-    theme.name = L"Test"; theme.dayImage = L"day.jpg"; theme.nightImage = L"night.jpg";
-    g_app.themes = {theme};
-    wallpaper = {{L"monitor-a", L"initial.jpg"}, {L"monitor-b", L"initial.jpg"}};
-    g_app.wallpaper.ResetSelection();
-    g_app.appliedImage.clear();
-    appDark = false;
-    ApplyCurrent(true);
-    deferApply = true;
-    appDark = true;
-    SendMessageW(g_app.hwnd, WM_SETTINGCHANGE, 0, 0);
-    Check(g_app.appliedImage.empty() && g_app.wallpaper.pending,
+    theme.name = L"Test";
+    theme.folder = tmpDir;
+    theme.dayImage = dayImg;
+    theme.nightImage = nightImg;
+
+    ThemeInfo newTheme;
+    newTheme.name = L"New";
+    newTheme.folder = tmpDir;
+    newTheme.dayImage = newDayImg;
+    newTheme.nightImage = newNightImg;
+
+    g_fakeThemes = {theme, newTheme};
+    g_wallpaper = {{L"monitor-a", L"initial.jpg"}, {L"monitor-b", L"initial.jpg"}};
+    g_appDark = false;
+
+    Config cfg{};
+    cfg.theme = L"Test";
+    cfg.switchMode = 1;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    ApplyCurrent(true, true, true);
+    Check(g_daemon.appliedImage.equals(dayImg.c_str()), "initial follow-system day applied");
+
+    // Accent-only ImmersiveColorSet broadcast while stage unchanged must NOT cause redundant write.
+    const int beforeAccentCalls = g_applyCalls;
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == beforeAccentCalls, "ImmersiveColorSet with unchanged stage skips redundant apply");
+
+    // Now flip system dark mode with deferred desktop confirmation.
+    g_deferApply = true;
+    g_appDark = true;
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    WaitForDaemonApplyDone();
+    Check(g_daemon.appliedImage.empty() && g_daemon.wallpaper.pending,
           "API success does not populate cache before desktop confirmation");
-    wallpaper[0].second = theme.nightImage;
+
+    g_wallpaper[0].second = nightImg;
     CheckExternalWallpaper();
-    Check(!g_app.cfg.noTheme, "delayed first monitor does not deselect theme");
-    wallpaper[1].second = theme.nightImage;
-    SendMessageW(g_app.hwnd, WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER, 0);
-    Check(!g_app.cfg.noTheme, "delayed wallpaper broadcast preserves theme");
-    deferApply = false;
-    appDark = false;
-    SendMessageW(g_app.hwnd, WM_SETTINGCHANGE, 0, 0);
-    Check(!g_app.cfg.noTheme && lastImage == theme.dayImage,
-          "following system still works after delayed completion");
-    g_app.cfg.autoSwitch = false;
-    wallpaper[0].second = theme.nightImage;
-    SendMessageW(g_app.hwnd, WM_TIMER, TM_TICK, 0);
-    Check(!g_app.cfg.noTheme && wallpaper[0].second == theme.nightImage,
+    Check(!g_daemon.cfg.noTheme, "delayed first monitor does not deselect theme");
+
+    g_wallpaper[1].second = nightImg;
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER, 0);
+    Check(!g_daemon.cfg.noTheme && g_daemon.appliedImage.equals(nightImg.c_str()),
+          "delayed wallpaper broadcast confirms multi-monitor theme");
+
+    g_deferApply = false;
+    g_appDark = false;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.cfg.noTheme && g_lastImage == dayImg,
+          "kPersonalizeChangedMsg switches wallpaper after delayed completion");
+
+    // Paused theme accepts its other image without overwriting.
+    g_daemon.cfg.autoSwitch = false;
+    g_wallpaper[0].second = nightImg;
+    SendMessageW(g_daemon.hwnd, WM_TIMER, kTimerWallpaper, 0);
+    Check(!g_daemon.cfg.noTheme && g_wallpaper[0].second == nightImg,
           "paused theme accepts its other image without automatic writing");
-    g_app.cfg.autoSwitch = true;
-    SendMessageW(g_app.hwnd, WM_TIMER, TM_TICK, 0);
-    Check(!g_app.cfg.noTheme && wallpaper[0].second == theme.dayImage,
+
+    g_daemon.cfg.autoSwitch = true;
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER, 0);
+    ApplyCurrent(false, false, true);
+    Check(!g_daemon.cfg.noTheme && g_wallpaper[0].second == dayImg,
           "resuming follows target even when previously applied cache matches");
-    // A real external change during the next delayed write must block every
-    // automatic entry point, including forced resume and mode changes.
-    deferApply = true;
-    appDark = true;
-    SendMessageW(g_app.hwnd, WM_SETTINGCHANGE, 0, 0);
-    wallpaper[0].second = L"manual-during-transition.jpg";
-    int calls = applyCalls;
-    SendMessageW(g_app.hwnd, WM_SETTINGCHANGE, 0, 0);
-    SendMessageW(g_app.hwnd, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
-    ApplyCurrent(true);
-    Check(applyCalls == calls && !g_app.cfg.noTheme,
-          "external candidate blocks automatic writes and forced resume");
+
+    // Real external change during an in-flight write blocks automatic writes & resume events.
+    g_deferApply = true;
+    g_appDark = true;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    g_wallpaper[0].second = L"C:\\manual-during-transition.jpg";
+    g_currentWallpaperReg = L"C:\\manual-during-transition.jpg";
+    const int callsBeforeBlock = g_applyCalls;
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    SendMessageW(g_daemon.hwnd, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+    SendMessageW(g_daemon.hwnd, WM_TIMECHANGE, 0, 0);
+    SendMessageW(g_daemon.hwnd, kScheduleFiredMsg, 0, 0);
+    ApplyCurrent(true, false, true);
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == callsBeforeBlock && !g_daemon.cfg.noTheme,
+          "external candidate blocks automatic writes, resume, and time-change entries");
+
     CheckExternalWallpaper(GetTickCount64() + WallpaperTracker::confirmMs);
-    Check(g_app.cfg.noTheme && savedConfig.noTheme && applyCalls == calls,
+    Check(g_daemon.cfg.noTheme && g_savedConfig.noTheme && g_applyCalls == callsBeforeBlock,
           "external wallpaper during write is preserved and persisted");
-    deferApply = false;
-    SelectTheme(0);
-    Check(!g_app.cfg.noTheme && !g_app.wallpaper.Blocked() && g_app.appliedImage == theme.nightImage,
-          "explicit selection clears pending external state");
-    appDark = false;
-    std::puts("PASS: delayed system following, pause/resume and manual changes during writes");
+
+    // Re-select theme via real WM_COPYDATA IpcCmd::SetTheme -> kIpcExecMsg.
+    g_deferApply = false;
+    g_appDark = false;
+    const auto payloadBytes = dw::EncodeIpcPayload(L"New");
+    COPYDATASTRUCT cds{};
+    cds.dwData = dw::PackIpcCopyDataTag(dw::IpcCmd::SetTheme);
+    cds.cbData = static_cast<DWORD>(payloadBytes.size());
+    cds.lpData = const_cast<uint8_t*>(payloadBytes.data());
+    const LRESULT ack = SendMessageW(g_daemon.hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+    Check(ack == dw::kIpcAck, "daemon WM_COPYDATA SetTheme returns kIpcAck");
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.cfg.noTheme && g_daemon.cfg.theme.equals(L"New") &&
+          g_lastImage == newDayImg && !g_daemon.wallpaper.Blocked(),
+          "IPC SetTheme clears noTheme/blocked state and applies new theme");
+
+    // Verify ReloadConfigAndApply reloads modified config from disk stub.
+    g_diskConfig.theme = L"Test";
+    g_diskConfig.noTheme = false;
+    ClearThemeCache(g_diskConfig);
+    const auto reloadBytes = dw::EncodeIpcPayload(L"");
+    COPYDATASTRUCT reloadCds{};
+    reloadCds.dwData = dw::PackIpcCopyDataTag(dw::IpcCmd::ReloadConfigAndApply);
+    reloadCds.cbData = static_cast<DWORD>(reloadBytes.size());
+    reloadCds.lpData = const_cast<uint8_t*>(reloadBytes.data());
+    Check(SendMessageW(g_daemon.hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&reloadCds)) == dw::kIpcAck,
+          "daemon WM_COPYDATA ReloadConfigAndApply returns kIpcAck");
+    WaitForDaemonApplyDone();
+    Check(g_daemon.cfg.theme.equals(L"Test") && g_lastImage == dayImg,
+          "ReloadConfigAndApply reloads disk config and applies Test theme");
+
+    DeleteFileW(dayImg.c_str());
+    DeleteFileW(nightImg.c_str());
+    DeleteFileW(newDayImg.c_str());
+    DeleteFileW(newNightImg.c_str());
+    std::puts("PASS: delayed system following, external change protection, resume events, and IPC SetTheme/Reload");
 }
 
-static void TestNestedThemeSelection() {
-    g_app.cfg = Config{};
-    g_app.cfg.theme = L"Old";
-    g_app.selIdx = 0;
-    g_app.simulateHour = 12;
-    g_app.glass = false;
-    ThemeInfo oldTheme, newTheme;
-    oldTheme.name = L"Old"; oldTheme.dayImage = L"old-day.jpg"; oldTheme.nightImage = L"old-night.jpg";
-    newTheme.name = L"New"; newTheme.dayImage = L"new-day.jpg"; newTheme.nightImage = L"new-night.jpg";
-    g_app.themes = {oldTheme, newTheme};
-    wallpaper = {{L"a", L"initial.jpg"}};
-    int calls = applyCalls;
-    duringApply = [] { SelectTheme(0); SelectTheme(1); };
-    ApplyCurrent(true, true);
-    duringApply = {};
-    Check(g_app.cfg.theme == newTheme.name && g_app.appliedImage.empty() && applyCalls == calls + 1,
-          "nested selection cancels old request without committing its cache");
-    MSG msg;
-    while (PeekMessageW(&msg, g_app.hwnd, kApplySelectionMessage, kApplySelectionMessage, PM_REMOVE))
-        DispatchMessageW(&msg);
-    Check(!g_app.cfg.noTheme && g_app.appliedImage == newTheme.dayImage && applyCalls == calls + 2,
-          "nested selections coalesce and apply only the latest theme");
-    g_app.cfg.autoSwitch = false;
-    wallpaper[0].second = oldTheme.nightImage;
-    CheckExternalWallpaper();
-    CheckExternalWallpaper(GetTickCount64() + WallpaperTracker::confirmMs);
-    Check(g_app.cfg.noTheme, "old theme folder is not a blanket whitelist");
-    SelectTheme(0);
-    duringRead = [] {
-        SendMessageW(g_app.hwnd, WM_SETTINGCHANGE, 0, 0);
-        g_app.themes = {g_app.themes[1]};
-        SelectTheme(0);
-    };
-    CheckExternalWallpaper();
-    duringRead = {};
-    Check(g_app.cfg.theme == newTheme.name && g_app.appliedImage.empty(),
-          "selection during snapshot read invalidates the previous result");
-    while (PeekMessageW(&msg, g_app.hwnd, kApplySelectionMessage, kApplySelectionMessage, PM_REMOVE))
-        DispatchMessageW(&msg);
-    Check(g_app.appliedImage == newTheme.dayImage && !g_app.selectionDeferred && !g_app.selectionQueued,
-          "snapshot reentrancy defers and applies latest selection safely");
-    std::puts("PASS: nested selection generation and deferred latest-theme apply");
-}
+// ---------------------------------------------------------------------------
+// 3B. P0 Cold-boot race & recovery tests (tray backoff, readFailed recovery,
+//     20s apply backoff + shell readiness, and early-armed Personalize watch)
+// ---------------------------------------------------------------------------
+void TestColdBootP0Fixes(const std::wstring& tmpDir) {
+    ResetFakeEnv();
+    const std::wstring dayImg = JoinPath(tmpDir, L"p0_day.jpg");
+    const std::wstring nightImg = JoinPath(tmpDir, L"p0_night.jpg");
+    TouchDummyFile(dayImg);
+    TouchDummyFile(nightImg);
 
-static void TestExternalWallpaper() {
-    g_app.cfg = Config{};
-    g_app.cfg.theme = L"Test";
-    g_app.selIdx = 0;
-    g_app.simulateHour = 12;
     ThemeInfo theme;
-    theme.name = L"Test"; theme.dayImage = L"day.jpg"; theme.nightImage = L"night.jpg";
-    g_app.themes = {theme};
-    wallpaper = {{L"monitor-a", L"initial.jpg"}, {L"monitor-b", L"initial.jpg"}};
-    g_app.wallpaper.ResetSelection();
-    g_app.appliedImage.clear();
-    g_app.glass = false;
-    ApplyCurrent(true);
-    int calls = applyCalls;
-    CheckExternalWallpaper();
-    Check(!g_app.cfg.noTheme, "application's wallpaper changes do not deselect theme");
-    wallpaper.push_back({L"monitor-c", L"other.jpg"});
-    CheckExternalWallpaper();
-    Check(!g_app.cfg.noTheme, "new monitor is not mistaken for an external change");
-    wallpaper[1].second = L"manual.jpg";
-    snapshotAvailable = false;
-    CheckExternalWallpaper();
-    Check(!g_app.cfg.noTheme, "failed read does not clear selection");
-    snapshotAvailable = true;
-    g_app.cfg.autoSwitch = false;
-    SendMessageW(g_app.hwnd, WM_TIMER, TM_TICK, 0);
-    Check(!g_app.cfg.noTheme && applyCalls == calls,
-          "external change waits for confirmation without overwriting wallpaper");
-    CheckExternalWallpaper(GetTickCount64() + WallpaperTracker::confirmMs);
-    Check(g_app.cfg.noTheme && g_app.selIdx == -1 && savedConfig.noTheme &&
-          savedConfig.theme.empty(), "manual change while paused persists no-theme state");
-    g_app.cfg = savedConfig;
-    g_app.selIdx = 0;
-    Check(SelectedTheme() == nullptr, "reloaded no-theme state has no selected theme");
-    g_app.cfg.autoSwitch = true;
-    ApplyCurrent(true);
-    SendMessageW(g_app.hwnd, WM_TIMER, TM_TICK, 0);
-    Check(applyCalls == calls, "no-theme state never reapplies automatically or forcibly");
-    SelectTheme(0);
-    Check(!g_app.cfg.noTheme && !savedConfig.noTheme && savedConfig.theme == theme.name &&
-          applyCalls == calls + 1, "choosing a theme resumes and persists selection");
-    calls = applyCalls;
-    wallpaper[0].second = L"";
-    CheckExternalWallpaper();
-    Check(!g_app.cfg.noTheme, "solid color waits for confirmation");
-    CheckExternalWallpaper(GetTickCount64() + WallpaperTracker::confirmMs);
-    Check(g_app.cfg.noTheme && applyCalls == calls, "solid color background exits theme");
-    std::puts("PASS: manual wallpaper changes, monitors, failure, persistence and re-selection");
-}
+    theme.name = L"ColdBoot";
+    theme.folder = tmpDir;
+    theme.dayImage = dayImg;
+    theme.nightImage = nightImg;
+    g_fakeThemes = {theme};
 
-static void TestFollowAppMode() {
-    g_app.cfg = Config{};
-    g_app.cfg.theme = L"Test";
-    g_app.cfg.switchMode = 1;
-    g_app.cfg.appearance = 0;
-    g_app.selIdx = 0;
-    appDark = false;
-    RefreshPalette();
-    Check(!g_app.pal.dark && TargetStage() == 0, "light application mode controls UI and wallpaper");
-    appDark = true;
-    RefreshPalette();
-    Check(g_app.pal.dark && TargetStage() == 1, "dark application mode controls UI and wallpaper");
-    g_app.cfg.appearance = 1;
-    RefreshPalette();
-    Check(!g_app.pal.dark && TargetStage() == 1, "explicit UI override leaves wallpaper following applications");
-    appDark = false;
-    std::puts("PASS: UI and wallpaper follow Windows application mode");
-}
+    // 1. Cold-boot readFailed (observed.empty()) must NOT deadlock PowerToys Personalize switch.
+    Config cfg{};
+    cfg.theme = L"ColdBoot";
+    cfg.switchMode = 1;
+    cfg.autoSwitch = true;
+    g_diskConfig = cfg;
+    g_appDark = true;
+    g_snapshotAvailable = false; // Explorer IDesktopWallpaper COM unavailable on cold boot.
+    g_currentWallpaperReg = dayImg;
+    ResetDaemonState(cfg, -1);
 
-static IDXGISurface* TargetSurface(float* dpi = nullptr) {
-    ID2D1Image* image = nullptr;
-    g_app.gfx.dc()->GetTarget(&image);
-    Check(image != nullptr, "render target exists");
-    ID2D1Bitmap1* bitmap = nullptr;
-    HRESULT hr = image->QueryInterface(IID_ID2D1Bitmap1, (void**)&bitmap);
-    image->Release();
-    Check(SUCCEEDED(hr), "target is bitmap");
-    if (dpi) { float y; bitmap->GetDpi(dpi, &y); }
-    IDXGISurface* surface = nullptr;
-    hr = bitmap->GetSurface(&surface);
-    bitmap->Release();
-    Check(SUCCEEDED(hr), "target has DXGI surface");
-    return surface;
-}
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.wallpaper.Blocked() && g_applyCalls == 1 && g_lastImage == nightImg,
+          "cold-boot COM read failure with no baseline does not block Personalize wallpaper switch");
 
-static void TestLazyGraphicsAndDpi() {
-    g_app.glass = true;
-    EnsureGlassBitmap(true);
-    RenderFrame();
-    StartAnim();
-    Check(!g_app.gfx.dc() && !g_glass.small && !g_timerPrecisionUsers,
-          "hidden startup does not initialize graphics or animation timers");
-    g_app.glass = false;
-    g_app.solidBg = true;
-    Check(EnsureUiInitialized(), "first UI initialization");
-    auto* context = g_app.gfx.dc();
-    Check(EnsureUiInitialized() && context == g_app.gfx.dc(), "UI initialization is idempotent");
-    UINT dpi = GetDpiForWindow(g_app.hwnd);
-    float targetDpi = 0;
-    IDXGISurface* before = TargetSurface(&targetDpi);
-    Check(std::fabs(targetDpi - dpi) < 0.01f && g_app.gfx.scale() == dpi / 96.0f,
-          "initial target uses window DPI");
-    RECT rc;
-    GetClientRect(g_app.hwnd, &rc);
-    g_app.gfx.resize(rc.right, rc.bottom, dpi + 48);
-    IDXGISurface* after = TargetSurface(&targetDpi);
-    IUnknown *a = nullptr, *b = nullptr;
-    before->QueryInterface(IID_IUnknown, (void**)&a);
-    after->QueryInterface(IID_IUnknown, (void**)&b);
-    Check(a == b && std::fabs(targetDpi - (dpi + 48)) < 0.01f,
-          "DPI change reuses actual swapchain buffer");
-    a->Release(); b->Release(); before->Release(); after->Release();
-    g_app.gfx.resize(rc.right, rc.bottom, dpi);
-    Check(g_app.gfx.begin(), "drawing remains available after DPI roundtrip");
-    g_app.gfx.dc()->Clear(D2D1::ColorF(0, 0.0f));
-    g_app.gfx.end();
-    {
-        AnimationTimerPrecision outer, inner;
-        outer.acquire(); outer.acquire(); inner.acquire();
-        Check(g_timerPrecisionUsers == 2, "nested precision request is balanced");
-        inner.release();
-        Check(g_timerPrecisionUsers == 1, "nested precision release preserves outer request");
+    // 2. Post-baseline transient readFailed retries with backoff and recovers (never permanently deadlocks).
+    g_snapshotAvailable = true;
+    g_wallpaper = {{L"monitor-a", nightImg}};
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.HasBaseline() && !g_daemon.wallpaper.Blocked(),
+          "baseline established once Explorer COM responds");
+
+    g_snapshotAvailable = false;
+    g_appDark = false;
+    const int callsBeforeTransientFail = g_applyCalls;
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER, 0);
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    Check(g_daemon.wallpaper.Blocked() && g_daemon.wallpaper.NeedsReadRetry() &&
+              g_daemon.wallpaper.NeedsPoll() && g_daemon.wallpaper.PollIntervalMs() == 300 &&
+              g_applyCalls == callsBeforeTransientFail,
+          "post-baseline COM failure enters bounded backoff retry instead of dropping silently");
+
+    // Verify backoff progression across retries 2..5 (600, 1200, 2400, 4000).
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.PollIntervalMs() == 600, "read retry #2 backoff is 600ms");
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.PollIntervalMs() == 1200, "read retry #3 backoff is 1200ms");
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.PollIntervalMs() == 2400, "read retry #4 backoff is 2400ms");
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.PollIntervalMs() == 4000, "read retry #5 backoff is 4000ms");
+
+    // Recovery on retry immediately catches up the deferred light-mode switch.
+    g_snapshotAvailable = true;
+    SendMessageW(g_daemon.hwnd, WM_TIMER, kTimerWallpaper, 0);
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.wallpaper.Blocked() && g_lastImage == dayImg,
+          "COM recovery during retry catches up deferred Personalize switch");
+
+    // Exhausting all 5 retries clears stale readFailed deadlock state.
+    g_snapshotAvailable = false;
+    for (unsigned i = 0; i < WallpaperTracker::maxReadRetries; ++i) {
+        CheckExternalWallpaper();
+        Check(g_daemon.wallpaper.Blocked(), "blocked during bounded retry window");
     }
-    Check(g_timerPrecisionUsers == 0, "idle releases timer precision");
-    std::puts("PASS: lazy graphics, real GPU buffer reuse on DPI change, timer lifetime");
+    CheckExternalWallpaper(); // Retry #5 failed -> exhausted -> cleared.
+    Check(!g_daemon.wallpaper.Blocked() && !g_daemon.wallpaper.NeedsReadRetry(),
+          "exhausting 5 read retries clears stale readFailed deadlock");
+    g_snapshotAvailable = true;
+
+    // 3. Tray exponential backoff retry, recovery, 60s cap, and TaskbarCreated reset.
+    ResetFakeEnv();
+    g_trayFailCount = 3;
+    const ULONGLONG t0 = 10000;
+    Check(TrayRetryDelayMs(0) == 100 && TrayRetryDelayMs(1) == 250 &&
+              TrayRetryDelayMs(2) == 500 && TrayRetryDelayMs(3) == 1000 &&
+              TrayRetryDelayMs(4) == 2000 && TrayRetryDelayMs(5) == 4000 &&
+              TrayRetryDelayMs(9) == 4000,
+          "tray retry backoff table is 100->250->500->1000->2000->4000ms");
+    AddTrayIcon(t0);
+    Check(!g_daemon.trayAdded && g_daemon.trayRetryTimerActive && g_daemon.trayRetryAttempt == 1,
+          "first tray failure schedules retry attempt 1");
+    AddTrayIcon(t0 + 100);
+    Check(!g_daemon.trayAdded && g_daemon.trayRetryAttempt == 2, "second tray failure advances attempt");
+    AddTrayIcon(t0 + 350);
+    Check(!g_daemon.trayAdded && g_daemon.trayRetryAttempt == 3, "third tray failure advances attempt");
+    AddTrayIcon(t0 + 850);
+    Check(g_daemon.trayAdded && !g_daemon.trayRetryTimerActive && g_daemon.trayRetryAttempt == 0,
+          "tray retry succeeds and clears retry timer");
+
+    // 60s cap stops retries; TaskbarCreated resets and succeeds.
+    g_daemon.trayAdded = false;
+    g_trayFailCount = 10;
+    AddTrayIcon(t0);
+    Check(g_daemon.trayRetryTimerActive, "retry active within 60s window");
+    AddTrayIcon(t0 + kTrayRetryMaxWindowMs);
+    Check(!g_daemon.trayAdded && !g_daemon.trayRetryTimerActive,
+          "tray retry stops after 60s window while TaskbarCreated remains active");
+    g_trayFailCount = 0;
+    g_daemon.taskbarCreatedMsg = WM_APP + 99;
+    SendMessageW(g_daemon.hwnd, g_daemon.taskbarCreatedMsg, 0, 0);
+    Check(g_daemon.trayAdded, "TaskbarCreated restores tray icon after retry cap");
+
+    // 4. Cold-boot apply backoff table (~20s) + shell readiness gating.
+    DWORD totalBackoff = 0;
+    for (size_t i = 0; i < kColdBootApplyAttemptCount; ++i) {
+        totalBackoff += kColdBootApplyBackoffMs[i];
+    }
+    Check(kColdBootApplyAttemptCount == 11 && totalBackoff == 20050,
+          "cold-boot apply backoff covers ~20s across 11 attempts");
+
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_appDark = true;
+    g_shellReadyAfterChecks = 3; // Shell unready for attempts 0 and 1, ready on attempt 2.
+    ResetDaemonState(cfg, -1);
+    ApplyCurrent(true, true, false);
+    WaitForDaemonApplyDone();
+    Check(g_shellReadyChecks >= 3 && g_applyCalls == 1 && g_lastImage == nightImg,
+          "ApplyWorker waits for Progman+Shell_TrayWnd readiness before calling ApplyWallpaper");
+
+    // 5. Early-armed Personalize watch catches changes signaled BEFORE single-thread loop starts.
+    ShutdownWorkersAndSchedulers();
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_appDark = true;
+    ResetDaemonState(cfg, -1);
+
+    Check(ArmPersonalizeWatchEarly() && g_daemon.personalizeWatchArmed && g_daemon.personalizeEvent != nullptr,
+          "ArmPersonalizeWatchEarly arms Personalize key before loop startup");
+    // Simulate a PowerToys Personalize registry write arriving in the startup window before loop entry.
+    SetEvent(g_daemon.personalizeEvent);
+    RearmScheduler();
+    const ULONGLONG watchDeadline = GetTickCount64() + 2000;
+    while (g_applyCalls == 0 && GetTickCount64() < watchDeadline) {
+        PollSingleThreadEvents(10);
+        PumpDaemonMessages(20);
+    }
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls >= 1 && g_lastImage == nightImg,
+          "pre-signaled Personalize event during startup window is never dropped");
+
+    DeleteFileW(dayImg.c_str());
+    DeleteFileW(nightImg.c_str());
+    std::puts("PASS: P0 cold-boot readFailed recovery, tray retry backoff, 20s shell-ready apply, and zero-gap Personalize watch");
 }
 
-static void TestNativeMinimize() {
-    HWND h = g_app.hwnd;
-    const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
-    Check((style & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW && !(style & WS_POPUP),
-          "main window retains standard caption and system controls");
-    RECT outer, client;
-    GetWindowRect(h, &outer); GetClientRect(h, &client);
-    Check(outer.right - outer.left == client.right && outer.bottom - outer.top == client.bottom,
-          "standard window style keeps the custom full-client frame");
-    ShowWindow(h, SW_SHOWNOACTIVATE);
-    TrackNormRect();
-    WINDOWPLACEMENT normal = {sizeof(normal)};
-    GetWindowPlacement(h, &normal);
-    const RECT normRect = g_app.normRect;
-    const float width = g_app.winWDip, height = g_app.winHDip;
+// ---------------------------------------------------------------------------
+// 3C. Wallpaper switch latency optimizations regression suite
+// ---------------------------------------------------------------------------
+void TestSwitchLatencyOptimizations(const std::wstring& tmpDir) {
+    const std::wstring dayImg = JoinPath(tmpDir, L"lat_day.jpg");
+    const std::wstring nightImg = JoinPath(tmpDir, L"lat_night.jpg");
+    TouchDummyFile(dayImg);
+    TouchDummyFile(nightImg);
 
-    // Click the actual custom caption button while the startup fade is unfinished.
-    g_app.winAnim = 0.35f;
-    g_app.winAnimating = true;
-    const auto& button = g_app.L.captionMin;
-    LPARAM point = MAKELPARAM((int)((button.left + button.right) * 0.5f * g_app.gfx.scale()),
-                             (int)((button.top + button.bottom) * 0.5f * g_app.gfx.scale()));
-    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, point);
-    SendMessageW(h, WM_LBUTTONUP, 0, point);
-    Check(IsIconic(h), "custom caption button minimizes through Windows");
-    Check(g_app.winWDip == width && g_app.winHDip == height,
-          "minimizing does not resize the content layout to icon dimensions");
-    Check(!g_app.winAnimating && !g_app.hideAfterAnim && g_app.winAnim == 1.0f,
-          "minimizing cancels the unfinished fade");
-    WINDOWPLACEMENT minimized = {sizeof(minimized)};
-    GetWindowPlacement(h, &minimized);
-    Check(EqualRect(&normal.rcNormalPosition, &minimized.rcNormalPosition),
-          "minimizing preserves the system restore rectangle");
-    Check(EqualRect(&normRect, &g_app.normRect), "minimizing preserves the maximize restore rectangle");
-    ShowMainWindow();
-    GetWindowRect(h, &outer);
-    Check(!IsIconic(h) && !IsZoomed(h) && IsWindowVisible(h) && EqualRect(&outer, &normRect),
-          "tray or second-instance show restores the normal position");
-    Check(!g_app.winAnimating && g_app.winAnim == 1.0f,
-          "restoring from the taskbar adds no application fade");
+    ThemeInfo theme;
+    theme.name = L"Latency";
+    theme.folder = tmpDir;
+    theme.dayImage = dayImg;
+    theme.nightImage = nightImg;
 
-    // A pending tray hide must not run after a native minimize / restore cycle.
-    StartWindowAnim(false);
-    SendMessageW(h, WM_SYSCOMMAND, SC_MINIMIZE | 1, 0);
-    SendMessageW(h, WM_SYSCOMMAND, SC_RESTORE | 1, 0);
-    StepAnim();
-    Check(!IsIconic(h) && IsWindowVisible(h) && !g_app.hideAfterAnim,
-          "system menu minimize/restore cancels a pending tray hide");
+    Config cfg{};
+    cfg.theme = L"Latency";
+    cfg.switchMode = 1;
+    cfg.autoSwitch = true;
 
-    const float zoomMs = g_app.zoomMs;
-    g_app.zoomMs = 40.0f;
-    StartZoom(true);
-    Check(IsZoomed(h), "existing maximize transition still reaches maximized state");
-    SendMessageW(h, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-    GetWindowPlacement(h, &minimized);
-    Check(IsIconic(h) && (minimized.flags & WPF_RESTORETOMAXIMIZED),
-          "Windows remembers minimize from maximized state");
-    Check(EqualRect(&normal.rcNormalPosition, &minimized.rcNormalPosition),
-          "maximized minimize preserves the original normal placement");
-    SendMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0);
-    Check(IsZoomed(h) && g_app.maximized && !IsIconic(h),
-          "system restore returns a minimized maximized window to maximized state");
-    SendMessageW(h, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-    ShowMainWindow();
-    Check(IsZoomed(h) && !IsIconic(h) && !g_app.winAnimating,
-          "tray restore also preserves maximized state without a custom fade");
-    StartZoom(false);
-    GetWindowRect(h, &outer);
-    Check(!IsZoomed(h) && EqualRect(&outer, &normRect),
-          "restore from maximized still returns to the original position");
-    g_app.zoomMs = zoomMs;
-    ShowWindow(h, SW_HIDE);
-    std::puts("PASS: native minimize/restore, placement, maximized state, fade interruption");
+    // 1. Double-trigger deduplication: 2x kPersonalizeChangedMsg + 1x ImmersiveColorSet -> 1 apply.
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_appDark = true;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == 1 && g_lastImage == nightImg,
+          "2x kPersonalizeChangedMsg + ImmersiveColorSet for same target deduplicates to 1 apply");
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    SendMessageW(g_daemon.hwnd, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == 1,
+          "post-confirmation duplicate Personalize/ImmersiveColorSet does not re-apply");
+
+    // 2. In-flight different-target preemption via applyCancelEvent (no 500ms polling wait).
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_appDark = true;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    HANDLE workerEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Check(workerEntered != nullptr, "create workerEntered event for preemption test");
+    bool cancelObserved = false;
+    g_duringApply = [&]() {
+        SetEvent(workerEntered);
+        HANDLE cancelEv = g_daemon.applyCancelEvent;
+        if (cancelEv && WaitForSingleObject(cancelEv, 2000) == WAIT_OBJECT_0) {
+            std::lock_guard<std::mutex> lock(g_fakeMutex);
+            cancelObserved = true;
+        }
+    };
+
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    Check(WaitForSingleObject(workerEntered, 2000) == WAIT_OBJECT_0,
+          "old apply worker entered ApplyWallpaper before preemption");
+    Check(g_daemon.applyingWallpaper, "daemon is applying old target when new Personalize event arrives");
+    const ULONGLONG oldGen = g_daemon.wallpaper.generation;
+    {
+        std::lock_guard<std::mutex> lock(g_fakeMutex);
+        g_duringApply = {};
+        g_appDark = false;
+    }
+    const ULONGLONG tPreempt = GetTickCount64();
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone(2000);
+    const ULONGLONG preemptMs = GetTickCount64() - tPreempt;
+    bool observedCancel = false;
+    {
+        std::lock_guard<std::mutex> lock(g_fakeMutex);
+        observedCancel = cancelObserved;
+    }
+    CloseHandle(workerEntered);
+    Check(observedCancel && g_daemon.wallpaper.generation > oldGen &&
+              g_lastImage == dayImg && g_daemon.appliedImage.equals(dayImg.c_str()) &&
+              preemptMs < 450,
+          "in-flight different target preempts via applyCancelEvent and switches immediately");
+
+    // 3. Hot path zero main-thread COM: g_snapshotAvailable=false + matching registry switches directly.
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_snapshotAvailable = false;
+    g_appDark = true;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    Check(g_readSnapshotCalls == 0 && !g_daemon.wallpaper.readFailed &&
+              !g_daemon.wallpaper.Blocked() && g_daemon.applyingWallpaper,
+          "hot path Personalize switch avoids main-thread COM snapshot read");
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == 1 && g_lastImage == nightImg &&
+              !g_daemon.wallpaper.readFailed && !g_daemon.wallpaper.Blocked(),
+          "hot path completes switch without entering readFailed block");
+
+    // Also verify hot path bypasses main-thread COM even after baseline is established.
+    g_snapshotAvailable = true;
+    g_wallpaper = {{L"monitor-a", nightImg}};
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.HasBaseline() && !g_daemon.wallpaper.Blocked(),
+          "baseline established before post-baseline hot-path check");
+    g_snapshotAvailable = false;
+    g_currentWallpaperReg = nightImg;
+    g_appDark = false;
+    const int readsBeforeHotPath = g_readSnapshotCalls;
+    const int callsBeforeHotPath = g_applyCalls;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    Check(g_readSnapshotCalls == readsBeforeHotPath && !g_daemon.wallpaper.readFailed &&
+              !g_daemon.wallpaper.Blocked() && g_daemon.applyingWallpaper,
+          "post-baseline hot path with matching registry skips main-thread COM read");
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == callsBeforeHotPath + 1 && g_lastImage == dayImg,
+          "post-baseline hot path switches wallpaper immediately despite unavailable COM snapshot");
+
+    // 4. External wallpaper protection does not regress when registry points to C:\manual.jpg.
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_appDark = false;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    ApplyCurrent(true, true, true);
+    CheckExternalWallpaper();
+    Check(g_daemon.wallpaper.HasBaseline() && !g_daemon.cfg.noTheme,
+          "theme baseline established before manual external wallpaper change");
+
+    g_wallpaper = {{L"monitor-a", L"C:\\manual.jpg"}};
+    g_currentWallpaperReg = L"C:\\manual.jpg";
+    g_appDark = true;
+    const int callsBeforeManual = g_applyCalls;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == callsBeforeManual && g_daemon.wallpaper.Blocked() && !g_daemon.cfg.noTheme,
+          "external wallpaper in registry prevents Personalize overwrite and enters confirmation");
+    CheckExternalWallpaper(GetTickCount64() + WallpaperTracker::confirmMs + 10);
+    Check(g_daemon.cfg.noTheme && g_savedConfig.noTheme && g_applyCalls == callsBeforeManual,
+          "confirmed external wallpaper exits theme cleanly without overwriting");
+
+    // 5. Cold-boot backoff + TaskbarCreated wakeup via applyWakeEvent.
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_appDark = true;
+    g_shellReady = false;
+    g_customBackoffMs = 5000;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    ApplyCurrent(true, true, false);
+    const ULONGLONG waitShellDeadline = GetTickCount64() + 2000;
+    int shellChecksSeen = 0;
+    while (GetTickCount64() < waitShellDeadline) {
+        {
+            std::lock_guard<std::mutex> lock(g_fakeMutex);
+            shellChecksSeen = g_shellReadyChecks;
+        }
+        if (shellChecksSeen >= 1) break;
+        Sleep(2);
+    }
+    Check(shellChecksSeen >= 1 && g_daemon.applyingWallpaper && g_applyCalls == 0,
+          "cold-boot worker checked unready shell and entered backoff sleep");
+    {
+        std::lock_guard<std::mutex> lock(g_fakeMutex);
+        g_shellReady = true;
+    }
+    const ULONGLONG tWake = GetTickCount64();
+    g_daemon.taskbarCreatedMsg = WM_APP + 99;
+    SendMessageW(g_daemon.hwnd, g_daemon.taskbarCreatedMsg, 0, 0);
+    WaitForDaemonApplyDone(2000);
+    const ULONGLONG wakeElapsed = GetTickCount64() - tWake;
+    Check(g_applyCalls == 1 && g_lastImage == nightImg && wakeElapsed < 1500,
+          "TaskbarCreated wakes sleeping apply worker via applyWakeEvent and applies immediately");
+
+    // 6. Dual-key SystemUsesLightTheme-only detection & QUNS_BUSY non-blocking fullscreen check.
+    ResetFakeEnv();
+    g_fakeThemes = {theme};
+    g_wallpaper = {{L"monitor-a", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_useDualKeyFake = true;
+    g_fakeHasApps = true;
+    g_fakeAppsLight = 1;
+    g_fakeHasSys = true;
+    g_fakeSysLight = 1;
+    g_diskConfig = cfg;
+    ResetDaemonState(cfg, -1);
+
+    ApplyCurrent(true, true, true);
+    CheckExternalWallpaper();
+    Check(g_lastImage == dayImg, "dual-key initial light state applies day image");
+
+    // Flip only SystemUsesLightTheme -> dark (AppsUseLightTheme remains light).
+    g_fakeSysLight = 0;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(g_lastImage == nightImg,
+          "SystemUsesLightTheme-only change to dark immediately switches to night image");
+
+    // Flip only SystemUsesLightTheme back -> light.
+    g_fakeSysLight = 1;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(g_lastImage == dayImg,
+          "SystemUsesLightTheme-only change to light immediately switches to day image");
+
+    // Synchronized two-key switch: AppsUseLightTheme flips first, then SystemUsesLightTheme follows -> 1 apply.
+    const int callsBeforeSyncPair = g_applyCalls;
+    g_fakeAppsLight = 0;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    g_fakeSysLight = 0;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == callsBeforeSyncPair + 1 && g_lastImage == nightImg,
+          "synchronized AppsUseLightTheme + SystemUsesLightTheme pair deduplicates to 1 apply");
+
+    // QUNS_BUSY (2) must NOT block automatic switches; only D3D fullscreen (3) and presentation (4) block.
+    Check(!IsFullscreenNotificationState(1u) && !IsFullscreenNotificationState(2u) &&
+              IsFullscreenNotificationState(3u) && IsFullscreenNotificationState(4u) &&
+              !IsFullscreenNotificationState(5u) && kFullscreenPollMs == 5000,
+          "QUNS_BUSY is excluded from fullscreen detection and poll interval is 5000ms");
+
+    g_useDualKeyFake = false;
+    g_fullscreenActive = IsFullscreenNotificationState(2u); // QUNS_BUSY -> false
+    g_appDark = false;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.deferredFullscreenApply && g_lastImage == dayImg,
+          "QUNS_BUSY does not defer automatic Personalize wallpaper switch");
+
+    const int callsBeforeD3d = g_applyCalls;
+    g_fullscreenActive = IsFullscreenNotificationState(3u); // QUNS_RUNNING_D3D_FULL_SCREEN -> true
+    g_appDark = true;
+    SendMessageW(g_daemon.hwnd, kPersonalizeChangedMsg, 0, 0);
+    Check(g_daemon.deferredFullscreenApply && g_applyCalls == callsBeforeD3d,
+          "QUNS_RUNNING_D3D_FULL_SCREEN still defers automatic switch");
+    g_fullscreenActive = false;
+    SendMessageW(g_daemon.hwnd, kFullscreenCheckMsg, 0, 0);
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.deferredFullscreenApply && g_lastImage == nightImg,
+          "exiting D3D fullscreen applies deferred wallpaper switch");
+
+    DeleteFileW(dayImg.c_str());
+    DeleteFileW(nightImg.c_str());
+    std::puts("PASS: switch latency regressions (dedup, preemption, zero-COM hot path, external guard, TaskbarCreated wake, dual-key & QUNS_BUSY)");
 }
 
-static std::wstring LayoutFont(IDWriteTextLayout* layout, UINT32 position) {
-    wchar_t family[256] = {};
-    Check(SUCCEEDED(layout->GetFontFamilyName(position, family, ARRAYSIZE(family))), "read font run");
-    return family;
-}
-
-static void TestLocalization() {
-    GUID id;
-    wchar_t name[64] = {};
-    Check(SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, name, 64), "create unique locale test key name");
-    const std::wstring keyPath = std::wstring(L"Software\\DynamicWallpapersLocaleTest-") + name;
-    HKEY key = nullptr;
-    Check(RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
-                         KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS,
-          "create isolated locale test key");
-    const bool fallback = ReadInstallLanguage(key, true) && !ReadInstallLanguage(key, false);
-    const bool chinese = WriteInstallLanguage(key, true) == ERROR_SUCCESS && ReadInstallLanguage(key, false);
-    const bool english = WriteInstallLanguage(key, false) == ERROR_SUCCESS && !ReadInstallLanguage(key, true);
-    RegCloseKey(key);
-    RegDeleteKeyW(HKEY_CURRENT_USER, keyPath.c_str());
-    Check(fallback, "missing install language follows Windows");
-    Check(chinese, "Chinese choice survives registry handoff on an English system");
-    Check(english, "English choice survives registry handoff on a Chinese system");
-
-    g_appChinese = chinese;
-    g_app.gfx.setTextLocale(g_appChinese);
-    Check(std::wstring(AppText(L"Themes", L"主题")) == L"主题" && FormatDuration(65) == L"1 小时 5 分钟",
-          "main window and core strings use the same language");
-    auto* zh = g_app.gfx.format(FONT_UI, 14.0f);
-    auto* en = g_app.gfx.format(FONT_UI, 14.0f, DWRITE_FONT_WEIGHT_NORMAL,
-                               DWRITE_TEXT_ALIGNMENT_LEADING, false, L"en-US");
-    wchar_t zhLocale[16] = {}, enLocale[16] = {};
-    Check(zh && en && zh != en && SUCCEEDED(zh->GetLocaleName(zhLocale, 16)) &&
-          SUCCEEDED(en->GetLocaleName(enLocale, 16)) && lstrcmpiW(zhLocale, L"zh-CN") == 0 &&
-          lstrcmpiW(enLocale, L"en-US") == 0, "font cache separates Chinese and English layouts");
-    auto* fallbackFace = g_app.gfx.format(L"DynamicWallpapersMissingTestFont,Segoe UI", 14.0f);
-    wchar_t family[64] = {};
-    Check(fallbackFace && SUCCEEDED(fallbackFace->GetFontFamilyName(family, 64)) &&
-          lstrcmpiW(family, L"Segoe UI") == 0, "missing fonts skip to a real installed family");
-    NONCLIENTMETRICSW metrics = {sizeof(metrics)};
-    Check(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0), "read Windows message font");
-    Check(SUCCEEDED(en->GetFontFamilyName(family, ARRAYSIZE(family))), "read system UI font");
-    const std::wstring systemFamily = family;
-    Check(SUCCEEDED(zh->GetFontFamilyName(family, ARRAYSIZE(family))) && systemFamily == family &&
-          (systemFamily == metrics.lfMessageFont.lfFaceName || systemFamily == L"Segoe UI"),
-          "both UI languages use Windows typography by default");
-    Check(ResolveAppLanguage(AppLanguage::System, true) && !ResolveAppLanguage(AppLanguage::System, false) &&
-          ResolveAppLanguage(AppLanguage::Chinese, false) && !ResolveAppLanguage(AppLanguage::English, true) &&
-          ParseAppLanguage(AppLanguageTag(AppLanguage::Chinese)) == AppLanguage::Chinese &&
-          ParseAppLanguage(L"invalid") == AppLanguage::System, "default, forced and saved application languages");
-    Check(DecodeFontPreference(EncodeFontPreference(L"\u5fae\u8f6f\u96c5\u9ed1 2")) == L"\u5fae\u8f6f\u96c5\u9ed1 2" &&
-          DecodeFontPreference(L"Tahoma") == L"Tahoma" && DecodeFontPreference(L"u16:broken").empty() &&
-          DecodeFontPreference(EncodeFontPreference(L"")).empty(), "new, legacy, invalid and default font preference values");
-
-    const auto fonts = g_app.gfx.installedFonts();
-    Check(std::any_of(fonts.begin(), fonts.end(), [](const auto& f) { return f.name == L"Arial" && !f.label.empty(); }),
-          "enumerate local font names and display labels");
-    const wchar_t* mixed = L"A\u4E2D\U00020000\uFF0Cz";
-    auto* layout = g_app.gfx.textLayout(mixed, en, 400, 100);
-    wchar_t scriptLocale[16] = {};
-    Check(layout && LayoutFont(layout, 0) == systemFamily && LayoutFont(layout, 1) == systemFamily &&
-          SUCCEEDED(layout->GetLocaleName(1, scriptLocale, ARRAYSIZE(scriptLocale))) && lstrcmpiW(scriptLocale, L"zh-CN") == 0,
-          "system retains base font and supplies appropriate Chinese fallback locale in English UI");
-    IDWriteTextLayout2* layout2 = nullptr;
-    IDWriteFontFallback* forcedFallback = nullptr;
-    Check(SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&layout2))) &&
-          SUCCEEDED(layout2->GetFontFallback(&forcedFallback)) && !forcedFallback,
-          "default layout does not override the Windows fallback chain");
-    layout2->Release();
-    layout->Release();
-    g_app.gfx.setUiFonts(L"Tahoma", L"Arial");
-    layout = g_app.gfx.textLayout(mixed, en, 400, 100);
-    Check(layout && LayoutFont(layout, 0) == L"Arial" && LayoutFont(layout, 1) == L"Tahoma" &&
-          LayoutFont(layout, 2) == L"Tahoma" && LayoutFont(layout, 3) == L"Tahoma" &&
-          LayoutFont(layout, 4) == L"Tahoma" && LayoutFont(layout, 5) == L"Arial",
-          "each script uses its selected family in the same layout, including supplementary Han");
-    layout->Release();
-    layout = g_app.gfx.textLayout(L"A", fallbackFace, 400, 100);
-    Check(layout && LayoutFont(layout, 0) == L"Segoe UI", "explicit families and icon formats bypass custom fonts");
-    layout->Release();
-    g_app.gfx.setUiFonts(L"DynamicWallpapersMissingTestFont", L"Arial");
-    layout = g_app.gfx.textLayout(mixed, en, 400, 100);
-    Check(layout && LayoutFont(layout, 1) == systemFamily && LayoutFont(layout, 0) == L"Arial",
-          "unavailable preference falls back without affecting the other script");
-    layout->Release();
-    g_app.gfx.setUiFonts(L"", L"");
-    g_appChinese = false;
-    g_app.gfx.setTextLocale(false);
-    std::puts("PASS: independent installer/app languages, localized text and mixed DirectWrite fonts");
-}
-
-static void TestAppearancePickersAndResize() {
-    const Config previous = g_app.cfg;
-    HWND h = g_app.hwnd;
-    RECT before = {};
-    GetWindowRect(h, &before);
-    const float scale = g_app.gfx.scale();
-    MINMAXINFO limits = {};
-    SendMessageW(h, WM_GETMINMAXINFO, 0, (LPARAM)&limits);
-    Check(limits.ptMinTrackSize.x < kWinW * scale && limits.ptMinTrackSize.y < kWinH * scale,
-          "native tracking permits shrinking below both startup dimensions");
-    SetWindowPos(h, nullptr, 0, 0, limits.ptMinTrackSize.x, limits.ptMinTrackSize.y, SWP_NOMOVE | SWP_NOZORDER);
-    const auto& L = g_app.L;
-    Check(L.maxScroll > 0 && L.ovCard.top >= Ui::TitleBarH && L.ovOk.bottom < g_app.winHDip &&
-          L.ovCard.left >= 0 && L.ovCard.right <= g_app.winWDip,
-          "small client scrolls and still fits the largest modal");
-
-    g_app.cfg.language = AppLanguage::English;
-    g_app.languageAnim = (float)g_app.cfg.language;
-    g_app.preferenceMotion = true;
-    RefreshAppLanguage();
-    g_app.statusMsg = L"Old message";
-    SendMessageW(h, WM_KEYDOWN, VK_TAB, 0);
-    Check(g_app.picker.focus == 0 && g_app.picker.open < 0 &&
-          L.preferences[0].bottom - g_app.scroll < g_app.winHDip,
-          "keyboard reveals and focuses the language segments without a dropdown");
-    const auto& lang = L.preferences[0];
-    const float langY = (lang.top + lang.bottom) / 2 - g_app.scroll;
-    for (int i = 0; i < 3; ++i)
-        Check(HitTest(lang.left + (i + 0.5f) * (lang.right - lang.left) / 3, langY) == CID_LANG0 + i,
-              "each language segment has its own hit target");
-    SendMessageW(h, WM_KEYDOWN, VK_LEFT, 0);
-    Check(g_app.picker.open < 0 && g_appChinese && savedConfig.language == AppLanguage::Chinese &&
-          g_app.statusMsg.empty() && FormatDuration(60) == L"1 小时", "language applies and saves without restarting");
-    StepPreferenceMotion(0.5f, 0.5f, 0.5f);
-    Check(g_app.languageAnim > 1 && g_app.languageAnim < 2, "language indicator animates between segments");
-    SendMessageW(h, WM_KEYDOWN, VK_TAB, 0);
-    SendMessageW(h, WM_KEYDOWN, VK_RETURN, 0);
-    const auto& c = g_app.picker;
-    Check(c.open == 1 && FontChoiceCount() > c.rows && std::wstring(FontChoiceLabel(0)) == L"跟随系统",
-          "font picker puts system before installed fonts");
-    const float x = c.popup.left + 30;
-    const float oppositeEdge = c.dropsBelow ? c.popup.bottom - 12 : c.popup.top + 12;
-    Check(c.reveal == 0 && HitPreferenceItem(x, oppositeEdge) < 0, "opening starts hidden and clipped rows cannot be hit");
-    StepPreferenceMotion(0.5f, 0.5f, 0.5f);
-    const auto half = RevealedFontPopup(c);
-    Check(c.reveal == 0.5f && (c.dropsBelow ? half.top == c.popup.top : half.bottom == c.popup.bottom) &&
-          HitPreferenceItem(x, oppositeEdge) < 0, "partial reveal is anchored to the font control");
-    auto finishMotion = []() { for (int i = 0; i < 25; ++i) StepPreferenceMotion(0.5f, 0.5f, 0.5f); };
-    finishMotion();
-    Check(c.reveal == 1 && HitPreferenceItem(x, oppositeEdge) >= 0, "completed reveal exposes all visible rows");
-
-    SendMessageW(h, WM_KEYDOWN, VK_HOME, 0);
-    finishMotion();
-    SendMessageW(h, WM_MOUSEWHEEL, MAKEWPARAM(0, -15), 0);
-    Check(c.scroll == 0 && c.scrollTarget == 12, "high-resolution wheel or touchpad delta sets a fractional-row target");
-    StepPreferenceMotion(0.5f, 0.5f, 0.5f);
-    Check(c.scroll == 6 && HitPreferenceItem(x, c.popup.top + kPickerPad + 28) == 1,
-          "pointer hits the row drawn at the intermediate scroll offset");
-    SendMessageW(h, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
-    Check(c.scroll == 6 && c.scrollTarget == 108, "a wheel notch adds to the scroll target without jumping the list");
-    finishMotion();
-    Check(c.scroll == 108, "wheel animation settles at its target");
-
-    SendMessageW(h, WM_KEYDOWN, VK_HOME, 0);
-    finishMotion();
-    for (int i = 0; i < c.rows; ++i) SendMessageW(h, WM_KEYDOWN, VK_DOWN, 0);
-    Check(c.highlighted == c.rows && c.scroll == 0 && c.scrollTarget == kPickerRow,
-          "arrowing past the viewport sets a nearby scroll target");
-    StepPreferenceMotion(0.5f, 0.5f, 0.5f);
-    Check(c.scroll == kPickerRow / 2, "keyboard scrolling moves through an intermediate offset");
-    SendMessageW(h, WM_KEYDOWN, VK_END, 0);
-    finishMotion();
-    Check(c.scroll == FontScrollLimit(c), "long font list navigates to the last page");
-    const int last = c.highlighted;
-    const auto expected = g_app.installedFonts[last - 1].name;
-    const auto point = MAKELPARAM((int)((c.popup.left + 30) * scale),
-        (int)((c.popup.top + kPickerPad + (c.rows - 0.5f) * kPickerRow) * scale));
-    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, point);
-    SendMessageW(h, WM_LBUTTONUP, 0, point);
-    Check(c.open < 0 && c.displayed == 1 && HitPreferenceItem(x, oppositeEdge) < 0 && savedConfig.chineseFont == expected &&
-          savedConfig.englishFont == previous.englishFont, "mouse selects and saves only the targeted script");
-    StepPreferenceMotion(0.5f, 0.5f, 0.5f);
-    Check(c.reveal == 0.5f && c.displayed == 1, "close keeps the dropdown visible during the collapse");
-    finishMotion();
-    Check(c.reveal == 0 && c.displayed < 0, "close animation removes the dropdown when settled");
-    g_app.preferenceMotion = false;
-    OpenPreferencePicker(2);
-    SendMessageW(h, WM_MOUSEWHEEL, MAKEWPARAM(0, -15), 0);
-    Check(c.reveal == 1 && c.scroll == c.scrollTarget, "motion disabled makes appearance and scrolling immediate");
-    SendMessageW(h, WM_KEYDOWN, VK_ESCAPE, 0);
-    Check(c.displayed < 0, "motion disabled closes immediately");
-    g_app.cfg = previous;
-    RefreshAppLanguage();
-    g_app.gfx.setUiFonts(previous.chineseFont, previous.englishFont);
-    g_app.preferenceMotion = true;
-    g_app.languageAnim = (float)previous.language;
-    g_app.picker = {};
-    g_app.scroll = g_app.scrollTarget = 0;
-    SetWindowPos(h, nullptr, 0, 0, before.right - before.left, before.bottom - before.top, SWP_NOMOVE | SWP_NOZORDER);
-    std::puts("PASS: language segments, dropdown expand/collapse, wheel and keyboard easing, and small-window layout");
-}
-
-static std::wstring MakeBitmap(const wchar_t* name, LONG width, LONG height) {
-    std::wstring path = JoinPath(ExeDir(), name);
-    BITMAPFILEHEADER file = {};
-    BITMAPINFOHEADER info = {};
-    info.biSize = sizeof(info); info.biWidth = width; info.biHeight = -height;
-    info.biPlanes = 1; info.biBitCount = 32; info.biCompression = BI_RGB;
-    std::vector<DWORD> pixels((size_t)width * height, 0xFF3070B0);
-    file.bfType = 0x4D42; file.bfOffBits = sizeof(file) + sizeof(info);
-    file.bfSize = file.bfOffBits + (DWORD)(pixels.size() * sizeof(DWORD));
+// ---------------------------------------------------------------------------
+// 4. Async WIC Thumbnail decoding, bounded aspect, cancellation & shutdown
+// ---------------------------------------------------------------------------
+std::wstring MakeTestBitmap(const std::wstring& path, LONG width, LONG height) {
+    BITMAPFILEHEADER file{};
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = width;
+    info.biHeight = -height;
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    info.biCompression = BI_RGB;
+    std::vector<DWORD> pixels(static_cast<size_t>(width) * static_cast<size_t>(height), 0xFF3070B0);
+    file.bfType = 0x4D42;
+    file.bfOffBits = sizeof(file) + sizeof(info);
+    file.bfSize = file.bfOffBits + static_cast<DWORD>(pixels.size() * sizeof(DWORD));
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     Check(handle != INVALID_HANDLE_VALUE, "create isolated image fixture");
-    DWORD written;
-    bool ok = WriteFile(handle, &file, sizeof(file), &written, nullptr) &&
-              WriteFile(handle, &info, sizeof(info), &written, nullptr) &&
-              WriteFile(handle, pixels.data(), (DWORD)(pixels.size() * 4), &written, nullptr);
+    DWORD written = 0;
+    const bool ok =
+        WriteFile(handle, &file, sizeof(file), &written, nullptr) &&
+        WriteFile(handle, &info, sizeof(info), &written, nullptr) &&
+        WriteFile(handle, pixels.data(), static_cast<DWORD>(pixels.size() * 4), &written, nullptr);
     CloseHandle(handle);
     Check(ok, "write isolated image fixture");
     return path;
 }
 
-static std::vector<ThumbResult> WaitResults(ThumbLoader& loader, size_t count) {
+std::vector<ThumbResult> WaitThumbResults(ThumbLoader& loader, size_t count) {
     std::vector<ThumbResult> results;
-    ULONGLONG until = GetTickCount64() + 5000;
+    const ULONGLONG until = GetTickCount64() + 5000;
     while (results.size() < count && GetTickCount64() < until) {
         auto ready = loader.takeResults();
         for (auto& result : ready) results.push_back(std::move(result));
@@ -729,125 +1199,150 @@ static std::vector<ThumbResult> WaitResults(ThumbLoader& loader, size_t count) {
     return results;
 }
 
-static void TestThumbnails() {
-    auto normal = MakeBitmap(L"thumbnail-fixture.bmp", 900, 600);
-    auto tall = MakeBitmap(L"thumbnail-tall.bmp", 1, 8192);
+void TestThumbnails(const std::wstring& tmpDir) {
+    const std::wstring normal = MakeTestBitmap(JoinPath(tmpDir, L"thumbnail-fixture.bmp"), 900, 600);
+    const std::wstring tall = MakeTestBitmap(JoinPath(tmpDir, L"thumbnail-tall.bmp"), 1, 8192);
+
     ThumbLoader loader;
-    const UINT message = WM_APP + 20;
-    loader.submit(g_app.hwnd, message, 1, {{1, 0, normal}, {1, 1, tall}, {1, 2, normal + L".missing"}});
-    auto decoded = WaitResults(loader, 3);
+    constexpr UINT message = WM_APP + 20;
+    loader.submit(g_daemon.hwnd, message, 1, {
+        {1, 0, normal, 0},
+        {1, 1, tall, 1},
+        {1, 2, normal + L".missing", 0},
+    });
+    auto decoded = WaitThumbResults(loader, 3);
     Check(decoded[0].width == 420 && decoded[0].height == 280 &&
-          decoded[0].pixels.size() == 420 * 280 * 4, "thumbnail is scaled PBGRA");
-    Check(decoded[1].width == 1 && decoded[1].height == 4096, "extreme aspect ratio is bounded");
+              decoded[0].pixels.size() == 420 * 280 * 4 && decoded[0].request.slot == 0,
+          "thumbnail is scaled PBGRA");
+    Check(decoded[1].width == 1 && decoded[1].height == 4096 && decoded[1].request.slot == 1,
+          "extreme aspect ratio is bounded");
     Check(decoded[2].pixels.empty(), "missing file returns a failure result");
+
     for (size_t gen = 2; gen <= 60; ++gen) {
         loader.cancel(gen);
-        loader.submit(g_app.hwnd, message, gen, {{gen, 0, normal}, {gen, 1, normal}});
+        loader.submit(g_daemon.hwnd, message, gen, {{gen, 0, normal, 0}, {gen, 1, normal, 1}});
     }
-    auto latest = WaitResults(loader, 2);
+    auto latest = WaitThumbResults(loader, 2);
     Check(latest[0].request.generation == 60 && latest[1].request.generation == 60,
           "rapid viewport replacement discards obsolete generations");
-    loader.submit(g_app.hwnd, message, 60, {{60, 2, normal}, {60, 3, normal}});
-    loader.stop(); loader.stop();
+
+    loader.submit(g_daemon.hwnd, message, 60, {{60, 2, normal, 0}, {60, 3, normal, 1}});
+    loader.stop();
+    loader.stop();
     Check(loader.takeResults().empty(), "shutdown joins worker and discards queued pixels");
 
-    ThemeInfo theme;
-    theme.name = L"Thumbnail fixture"; theme.dayImage = theme.nightImage = normal;
-    g_app.themes.assign(48, theme);
-    ComputeLayout(g_app.L);
-    SyncThumbs();
-    // Cancel work while scrolling and changing the theme list.
-    g_app.scroll = g_app.scrollTarget = g_app.L.maxScroll;
-    SyncThumbs();
-    ClearThumbs();
-    g_app.themes.assign(1, theme);
-    g_app.scroll = g_app.scrollTarget = 0;
-    ComputeLayout(g_app.L);
-    SyncThumbs();
-    ULONGLONG until = GetTickCount64() + 5000;
-    while (!g_app.thumbs[0] && GetTickCount64() < until) {
-        MSG msg;
-        while (PeekMessageW(&msg, g_app.hwnd, kThumbReadyMessage, kThumbReadyMessage, PM_REMOVE))
-            DispatchMessageW(&msg);
-        Sleep(1);
-    }
-    Check(g_app.thumbs[0] && g_app.thumbs.size() == 1,
-          "UI accepts current thumbnail after scroll and theme replacement");
-    ClearThumbs();
-    g_thumbLoader.stop();
-    DeleteFileW(normal.c_str()); DeleteFileW(tall.c_str());
-    std::puts("PASS: WIC decoding, missing images, cancellation, scrolling, UI upload, shutdown");
+    DeleteFileW(normal.c_str());
+    DeleteFileW(tall.c_str());
+    std::puts("PASS: WIC decoding, missing images, dual-slot requests, cancellation, shutdown");
 }
 
-static void TestShellIdentity() {
-    const std::wstring exe = ExePath();
-    const std::wstring icon = JoinPath(ExeDir(), kShellIconFile) + L",0";
-    SetShellWindowRelaunch(g_app.hwnd, exe, icon, L" --show", IDS_SHELL_TITLE, kShellAppId);
+// ---------------------------------------------------------------------------
+// 5. Localization handoff & Shell AUMID / Relaunch identity
+// ---------------------------------------------------------------------------
+void TestLocalizationAndShellIdentity() {
+    GUID id{};
+    wchar_t name[64] = {};
+    Check(SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, name, 64), "create unique locale test key name");
+    const std::wstring keyPath = std::wstring(L"Software\\DynamicWallpapersLocaleTest-") + name;
+    HKEY key = nullptr;
+    Check(RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
+                          KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS,
+          "create isolated volatile locale test key");
+    const bool fallback = ReadInstallLanguage(key, true) && !ReadInstallLanguage(key, false);
+    const bool chinese = WriteInstallLanguage(key, true) == ERROR_SUCCESS && ReadInstallLanguage(key, false);
+    const bool english = WriteInstallLanguage(key, false) == ERROR_SUCCESS && !ReadInstallLanguage(key, true);
+    RegCloseKey(key);
+    RegDeleteKeyW(HKEY_CURRENT_USER, keyPath.c_str());
+
+    Check(fallback, "missing install language follows Windows");
+    Check(chinese, "Chinese choice survives registry handoff on an English system");
+    Check(english, "English choice survives registry handoff on a Chinese system");
+
+    g_appChinese = true;
+    Check(std::wstring(::AppText(L"Themes", L"主题")) == L"主题" && FormatDuration(65) == L"1 小时 5 分钟",
+          "Chinese localized strings and duration formatting");
+    g_appChinese = false;
+    Check(std::wstring(::AppText(L"Themes", L"主题")) == L"Themes" && FormatDuration(65) == L"1 hr 5 min",
+          "English localized strings and duration formatting");
+
+    Check(ResolveAppLanguage(AppLanguage::System, true) && !ResolveAppLanguage(AppLanguage::System, false) &&
+              ResolveAppLanguage(AppLanguage::Chinese, false) && !ResolveAppLanguage(AppLanguage::English, true) &&
+              ParseAppLanguage(AppLanguageTag(AppLanguage::Chinese)) == AppLanguage::Chinese &&
+              ParseAppLanguage(L"invalid") == AppLanguage::System,
+          "default, forced and saved application languages");
+    Check(DecodeFontPreference(EncodeFontPreference(L"\u5fae\u8f6f\u96c5\u9ed1 2")) == L"\u5fae\u8f6f\u96c5\u9ed1 2" &&
+              DecodeFontPreference(L"Tahoma") == L"Tahoma" &&
+              DecodeFontPreference(L"u16:broken").empty() &&
+              DecodeFontPreference(EncodeFontPreference(L"")).empty(),
+          "new, legacy, invalid and default font preference values");
+
+    const std::wstring exe = ::ExePath();
+    const std::wstring icon = ::JoinPath(::ExeDir(), kShellIconFile) + L",0";
+    SetShellWindowRelaunch(g_daemon.hwnd, exe, icon, L" --show", IDS_SHELL_TITLE, kShellAppId);
     IPropertyStore* store = nullptr;
-    Check(SUCCEEDED(SHGetPropertyStoreForWindow(g_app.hwnd, IID_IPropertyStore, (void**)&store)),
-          "read the window's Windows Shell properties");
-    auto expect = [&](REFPROPERTYKEY key, const std::wstring& expected, const char* message) {
-        PROPVARIANT value = {};
-        Check(SUCCEEDED(store->GetValue(key, &value)) && value.vt == VT_LPWSTR &&
-              value.pwszVal && expected == value.pwszVal, message);
+    Check(SUCCEEDED(SHGetPropertyStoreForWindow(g_daemon.hwnd, IID_IPropertyStore,
+                                                reinterpret_cast<void**>(&store))),
+          "read window Shell property store");
+    auto expect = [&](REFPROPERTYKEY pkey, const std::wstring& expected, const char* msg) {
+        PROPVARIANT value{};
+        Check(SUCCEEDED(store->GetValue(pkey, &value)) && value.vt == VT_LPWSTR &&
+                  value.pwszVal && expected == value.pwszVal,
+              msg);
         PropVariantClear(&value);
     };
-    expect(PKEY_AppUserModel_ID, kShellAppId, "window uses the app's explicit Shell identity");
-    expect(PKEY_AppUserModel_RelaunchIconResource, icon, "Shell uses a versioned icon path");
-    expect(PKEY_AppUserModel_RelaunchCommand, L"\"" + exe + L"\" --show", "Shell relaunch opens the window");
-    expect(PKEY_AppUserModel_RelaunchDisplayNameResource, L"@" + exe + L",-" + std::to_wstring(IDS_SHELL_TITLE),
-           "Shell relaunch uses the embedded app title");
+    expect(PKEY_AppUserModel_ID, kShellAppId, "window uses explicit Shell AUMID");
+    expect(PKEY_AppUserModel_RelaunchIconResource, icon, "Shell uses versioned icon resource");
+    expect(PKEY_AppUserModel_RelaunchCommand, L"\"" + exe + L"\" --show", "Shell relaunch opens UI");
+    expect(PKEY_AppUserModel_RelaunchDisplayNameResource,
+           L"@" + exe + L",-" + std::to_wstring(IDS_SHELL_TITLE),
+           "Shell relaunch uses embedded app title");
     store->Release();
+
+    std::puts("PASS: install/app localization, font preference codec, and Shell AUMID relaunch identity");
 }
 
-int wmain(int argc, wchar_t** argv) {
+} // namespace
+
+int main() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize COM");
-    WNDCLASSW wc = {};
-    wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"DynamicWallpapersIsolatedTests";
-    Check(RegisterClassW(&wc) != 0, "register isolated window class");
-    g_app.hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName,
-        L"Dynamic Wallpapers isolated tests", kMainWindowStyle, 0, 0, 700, 764,
-        nullptr, nullptr, wc.hInstance, nullptr);
-    Check(g_app.hwnd != nullptr, "create hidden isolated test window");
-    if (argc > 1 && lstrcmpW(argv[1], L"--preview-localization") == 0) {
-        if (argc > 2) g_app.cfg.language = ParseAppLanguage(argv[2]);
-        RefreshAppLanguage();
-        g_app.languageAnim = (float)g_app.cfg.language;
-        RefreshPreferenceMotion();
-        g_app.cfg.autoSwitch = false;
-        g_app.cfg.noTheme = true;
-        g_app.cfg.minimizeToTray = false;
-        g_app.glass = false;
-        g_app.solidBg = true;
-        RefreshPalette();
-        Check(EnsureUiInitialized(), "initialize localization preview");
-        ShowWindow(g_app.hwnd, SW_SHOW);
-        MSG msg;
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        g_app.gfx.shutdown();
-        CoUninitialize();
-        return 0;
-    }
-    TestWallpaperState();
+
+    TempDirGuard tmpDir;
+    tmpDir.path = CreateTempFixtureDir();
+
+    InitializeCriticalSection(&g_daemon.ipcLock);
+    g_daemon.hInst = GetModuleHandleW(nullptr);
+    const std::wstring clsName = L"DW_StartupTestDaemonWnd_" + std::to_wstring(GetCurrentProcessId());
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DaemonWndProc;
+    wc.hInstance = g_daemon.hInst;
+    wc.lpszClassName = clsName.c_str();
+    Check(RegisterClassExW(&wc) != 0, "register isolated daemon test window class");
+
+    g_daemon.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, clsName.c_str(),
+                                    L"DW Startup Test Daemon", WS_POPUP, 0, 0, 1, 1,
+                                    nullptr, nullptr, g_daemon.hInst, nullptr);
+    Check(g_daemon.hwnd != nullptr, "create isolated daemon test window");
+
     TestWallpaperTracker();
-    TestDelayedWallpaper();
-    TestExternalWallpaper();
-    TestNestedThemeSelection();
-    TestFollowAppMode();
-    TestLazyGraphicsAndDpi();
-    TestLocalization();
-    TestAppearancePickersAndResize();
-    TestNativeMinimize();
-    TestThumbnails();
-    TestShellIdentity();
-    DestroyWindow(g_app.hwnd);
-    g_app.gfx.shutdown();
+    TestDaemonWallpaperState(tmpDir.path);
+    TestDaemonDelayedAndExternalWallpaper(tmpDir.path);
+    TestColdBootP0Fixes(tmpDir.path);
+    TestSwitchLatencyOptimizations(tmpDir.path);
+    TestThumbnails(tmpDir.path);
+    TestLocalizationAndShellIdentity();
+
+    DestroyWindow(g_daemon.hwnd);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    UnregisterClassW(clsName.c_str(), g_daemon.hInst);
+    DeleteCriticalSection(&g_daemon.ipcLock);
     CoUninitialize();
-    std::printf("PASS: all %d checks (no wallpaper/config/autostart writes)\n", checks);
+
+    std::printf("ALL M7 STARTUP TESTS PASSED (%d checks, zero real wallpaper/config/autostart writes)\n", g_checks);
     return 0;
 }
