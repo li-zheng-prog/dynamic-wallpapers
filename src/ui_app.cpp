@@ -73,6 +73,8 @@ void parseExtraArgsIntoOptions(const std::wstring& args, UiLaunchOptions& opts) 
             opts.forceAcrylicBackdrop = true;
             opts.forceSolidBackdrop = false;
             opts.forceMicaBackdrop = false;
+        } else if (a == L"--win10") {
+            opts.simulateWin10 = true;
         } else if (a.rfind(L"--simulate-hour=", 0) == 0) {
             opts.simulateHour = _wtoi(a.substr(16).c_str());
         } else if (a.rfind(L"--hover-card=", 0) == 0) {
@@ -82,6 +84,22 @@ void parseExtraArgsIntoOptions(const std::wstring& args, UiLaunchOptions& opts) 
         }
     }
     LocalFree(argv);
+}
+
+bool isWindows11OrGreater() {
+    static const bool win11 = []() {
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll) return false;
+        auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+        if (!fn) return false;
+        OSVERSIONINFOW osvi{};
+        osvi.dwOSVersionInfoSize = sizeof(osvi);
+        if (fn(&osvi) != 0) return false;
+        return osvi.dwMajorVersion > 10 ||
+               (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 22000);
+    }();
+    return win11;
 }
 
 } // namespace
@@ -255,6 +273,10 @@ void UiApp::loadLogoBitmap() {
 // ---------------------------------------------------------------------------
 // DWM Acrylic & Win10 fallback attributes
 // ---------------------------------------------------------------------------
+bool UiApp::windowMaterialSupported() const {
+    return !options_.simulateWin10 && isWindows11OrGreater();
+}
+
 void UiApp::applyDwmAttributes(bool force) {
     if (!window_) return;
 
@@ -262,6 +284,7 @@ void UiApp::applyDwmAttributes(bool force) {
     if (options_.forceSolidBackdrop) mode = 0;
     else if (options_.forceMicaBackdrop) mode = 1;
     else if (options_.forceAcrylicBackdrop) mode = 2;
+    if (options_.simulateWin10) mode = 0;
 
     if (!force && dwmApplied_ && appliedDwmDark_ == palette_.dark && appliedDwmBackdrop_ == mode) {
         return;
@@ -276,13 +299,15 @@ void UiApp::applyDwmAttributes(bool force) {
     DwmSetWindowAttribute(window_, kDwmUseImmersiveDarkMode, &useDark, sizeof(useDark));
 
     const DWORD corner = kDwmCornerRound;
-    const HRESULT cornerHr = DwmSetWindowAttribute(window_, kDwmWindowCornerPreference, &corner, sizeof(corner));
+    const HRESULT cornerHr = options_.simulateWin10
+        ? E_NOTIMPL
+        : DwmSetWindowAttribute(window_, kDwmWindowCornerPreference, &corner, sizeof(corner));
 
     dwmApplied_ = true;
     appliedDwmDark_ = palette_.dark;
     appliedDwmBackdrop_ = mode;
 
-    if (FAILED(cornerHr) || mode == 0) {
+    if (options_.simulateWin10 || FAILED(cornerHr) || mode == 0) {
         if (SUCCEEDED(cornerHr)) {
             const DWORD noneBackdrop = kDwmBackdropNone;
             DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &noneBackdrop, sizeof(noneBackdrop));

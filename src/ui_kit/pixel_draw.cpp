@@ -2790,11 +2790,14 @@ std::vector<RECT> computeWeightedSegmentRects(const RECT& bounds, const std::vec
 void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<SegmentedItem>& items,
     int activeIndex, int hoveredIndex, int pressedIndex, const MaterialPalette& p, HFONT font, int dpi,
     float cornerRadius, int insetPad, float activePos, int prevActiveIndex,
-    const std::vector<int>* segmentWeights, const float* hoverWeights) {
+    const std::vector<int>* segmentWeights, const float* hoverWeights, bool enabled) {
     if (items.empty()) return;
     const float w = static_cast<float>(bounds.right - bounds.left);
     const float h = static_cast<float>(bounds.bottom - bounds.top);
     if (w <= 4.0f || h <= 4.0f) return;
+
+    const int effHovered = enabled ? hoveredIndex : -1;
+    const int effPressed = enabled ? pressedIndex : -1;
 
     const float hDp = h * 96.0f / static_cast<float>(std::max(96, dpi));
     const float outerR = (cornerRadius >= 0.0f)
@@ -2846,24 +2849,27 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
         return 0.0f;
     };
     auto segHoverWeight = [&](int idx) -> float {
+        if (!enabled) return 0.0f;
         if (hoverWeights) return std::clamp(hoverWeights[idx], 0.0f, 1.0f);
-        return (idx == hoveredIndex) ? 1.0f : 0.0f;
+        return (idx == effHovered) ? 1.0f : 0.0f;
     };
 
     {
         ScopedGraphics sg(dc);
         Gdiplus::Graphics& g = sg.get();
 
-        const COLORREF trackFill = p.dark ? p.surface : p.surfaceContainerLow;
+        const COLORREF baseTrackFill = p.dark ? p.surface : p.surfaceContainerLow;
+        const COLORREF trackFill = enabled ? baseTrackFill : blendColor(p.cardBg, baseTrackFill, 0.55f);
         Gdiplus::GraphicsPath outerPath;
         buildRoundRectPath(outerPath, static_cast<float>(bounds.left) + 0.5f, static_cast<float>(bounds.top) + 0.5f,
             w - 1.0f, h - 1.0f, std::max(0.0f, outerR - 0.5f));
         Gdiplus::SolidBrush trackBrush(toGdip(trackFill));
         g.FillPath(&trackBrush, &outerPath);
-        Gdiplus::Pen trackRim(toGdip(p.outlineVariant, p.dark ? 110 : 115), 1.0f);
+        const BYTE trackRimAlpha = enabled ? (p.dark ? 110 : 115) : (p.dark ? 55 : 65);
+        Gdiplus::Pen trackRim(toGdip(p.outlineVariant, trackRimAlpha), 1.0f);
         g.DrawPath(&trackRim, &outerPath);
 
-        const float maxDivAlpha = p.dark ? 95.0f : 125.0f;
+        const float maxDivAlpha = enabled ? (p.dark ? 95.0f : 125.0f) : (p.dark ? 45.0f : 55.0f);
         for (int i = 1; i < n; ++i) {
             const float hoverFade = 1.0f - std::max(segHoverWeight(i), segHoverWeight(i - 1));
             const float dist = std::abs(pos - (static_cast<float>(i) - 0.5f));
@@ -2878,23 +2884,25 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
                 sx, static_cast<float>(bounds.bottom) - divPad);
         }
 
-        for (int i = 0; i < n; ++i) {
-            const float hw = segHoverWeight(i);
-            const bool pressed = (i == pressedIndex);
-            const float inactiveFactor = 1.0f - segActiveWeight(i);
-            const float strength = pressed ? 1.0f : hw;
-            if (strength <= 0.01f || inactiveFactor <= 0.02f) continue;
-            const RECT& sr = segs[static_cast<size_t>(i)];
-            const float sw = static_cast<float>(sr.right - sr.left);
-            const float sh = static_cast<float>(sr.bottom - sr.top);
-            if (sw <= 1.0f || sh <= 1.0f) continue;
-            const float a = (pressed ? 0.11f : (0.06f * hw)) * inactiveFactor;
-            const COLORREF fill = blendColor(trackFill, p.onSurface, a);
-            Gdiplus::GraphicsPath hovPath;
-            buildRoundRectPath(hovPath, static_cast<float>(sr.left), static_cast<float>(sr.top),
-                sw, sh, thumbR);
-            Gdiplus::SolidBrush hb(toGdip(fill));
-            g.FillPath(&hb, &hovPath);
+        if (enabled) {
+            for (int i = 0; i < n; ++i) {
+                const float hw = segHoverWeight(i);
+                const bool pressed = (i == effPressed);
+                const float inactiveFactor = 1.0f - segActiveWeight(i);
+                const float strength = pressed ? 1.0f : hw;
+                if (strength <= 0.01f || inactiveFactor <= 0.02f) continue;
+                const RECT& sr = segs[static_cast<size_t>(i)];
+                const float sw = static_cast<float>(sr.right - sr.left);
+                const float sh = static_cast<float>(sr.bottom - sr.top);
+                if (sw <= 1.0f || sh <= 1.0f) continue;
+                const float a = (pressed ? 0.11f : (0.06f * hw)) * inactiveFactor;
+                const COLORREF fill = blendColor(trackFill, p.onSurface, a);
+                Gdiplus::GraphicsPath hovPath;
+                buildRoundRectPath(hovPath, static_cast<float>(sr.left), static_cast<float>(sr.top),
+                    sw, sh, thumbR);
+                Gdiplus::SolidBrush hb(toGdip(fill));
+                g.FillPath(&hb, &hovPath);
+            }
         }
 
         if (activeIndex >= 0 && activeIndex < n) {
@@ -2910,19 +2918,25 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
             const float th = static_cast<float>(innerBounds.bottom - innerBounds.top);
 
             if (tw > 1.0f && th > 1.0f) {
-                Gdiplus::GraphicsPath shPath;
-                buildRoundRectPath(shPath, tx0, ty0 + 1.0f, tw, th, thumbR);
-                Gdiplus::SolidBrush shBrush(p.dark
-                    ? Gdiplus::Color(60, 0, 0, 0)
-                    : Gdiplus::Color(24, 15, 23, 42));
-                g.FillPath(&shBrush, &shPath);
+                if (enabled) {
+                    Gdiplus::GraphicsPath shPath;
+                    buildRoundRectPath(shPath, tx0, ty0 + 1.0f, tw, th, thumbR);
+                    Gdiplus::SolidBrush shBrush(p.dark
+                        ? Gdiplus::Color(60, 0, 0, 0)
+                        : Gdiplus::Color(24, 15, 23, 42));
+                    g.FillPath(&shBrush, &shPath);
+                }
 
-                COLORREF fill = p.secondaryContainer;
+                COLORREF fill = enabled
+                    ? p.secondaryContainer
+                    : blendColor(p.cardBg, p.dark ? p.surfaceContainerHighest : p.surfaceContainerHigh, 0.55f);
                 const COLORREF fg = p.onSecondaryContainer;
-                const float activeHw = animating ? 0.0f : segHoverWeight(activeIndex);
-                const bool activePre = !animating && pressedIndex == activeIndex;
-                if (activePre) fill = blendColor(fill, fg, 0.12f);
-                else if (activeHw > 0.01f) fill = blendColor(fill, fg, 0.06f * activeHw);
+                if (enabled) {
+                    const float activeHw = animating ? 0.0f : segHoverWeight(activeIndex);
+                    const bool activePre = !animating && effPressed == activeIndex;
+                    if (activePre) fill = blendColor(fill, fg, 0.12f);
+                    else if (activeHw > 0.01f) fill = blendColor(fill, fg, 0.06f * activeHw);
+                }
 
                 Gdiplus::GraphicsPath thumbPath;
                 buildRoundRectPath(thumbPath, tx0 + 0.5f, ty0 + 0.5f,
@@ -2930,11 +2944,13 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
                 Gdiplus::SolidBrush tb(toGdip(fill));
                 g.FillPath(&tb, &thumbPath);
 
-                Gdiplus::Pen rim(toGdip(p.dark ? p.onSurface : p.outlineVariant, p.dark ? 28 : 95), 1.0f);
+                const BYTE thumbRimAlpha = enabled ? (p.dark ? 28 : 95) : (p.dark ? 18 : 48);
+                Gdiplus::Pen rim(toGdip(p.dark ? p.onSurface : p.outlineVariant, thumbRimAlpha), 1.0f);
                 g.DrawPath(&rim, &thumbPath);
             }
         }
 
+        const COLORREF disabledFg = blendColor(p.cardBg, p.onSurfaceVariant, 0.42f);
         for (int i = 0; i < n; ++i) {
             const float aw = segActiveWeight(i);
             const float cw = segCheckWeight(i);
@@ -2942,7 +2958,7 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
             const Icon effectiveIcon = isAutoCheck ? Icon::Check : items[static_cast<size_t>(i)].icon;
             if (isAutoCheck && cw <= 0.015f) continue;
 
-            const COLORREF fg = blendColor(p.onSurface, p.onSecondaryContainer, aw);
+            const COLORREF fg = enabled ? blendColor(p.onSurface, p.onSecondaryContainer, aw) : disabledFg;
             const RECT& sr = segs[static_cast<size_t>(i)];
             const bool hasLabel = !items[static_cast<size_t>(i)].label.empty();
 
@@ -2964,12 +2980,13 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
         }
     }
 
+    const COLORREF disabledFg = blendColor(p.cardBg, p.onSurfaceVariant, 0.42f);
     for (int i = 0; i < n; ++i) {
         if (items[static_cast<size_t>(i)].label.empty()) continue;
         const float aw = segActiveWeight(i);
         const float cw = segCheckWeight(i);
         const bool isAutoCheck = (items[static_cast<size_t>(i)].icon == Icon::None);
-        const COLORREF fg = blendColor(p.onSurface, p.onSecondaryContainer, aw);
+        const COLORREF fg = enabled ? blendColor(p.onSurface, p.onSecondaryContainer, aw) : disabledFg;
         const RECT& sr = segs[static_cast<size_t>(i)];
 
         const float slotW = static_cast<float>(iconSz + gap) * (isAutoCheck ? cw : 1.0f);

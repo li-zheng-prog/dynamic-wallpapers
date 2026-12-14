@@ -58,6 +58,9 @@ void parseCommandLine(dw::UiLaunchOptions& opts, std::wstring& outForwardArgs) {
             opts.forceSolidBackdrop = false;
             opts.forceMicaBackdrop = false;
             appendForward(a);
+        } else if (a == L"--win10") {
+            opts.simulateWin10 = true;
+            appendForward(a);
         } else if (a.rfind(L"--simulate-hour=", 0) == 0) {
             opts.simulateHour = std::wcstol(a.substr(16).c_str(), nullptr, 10);
             appendForward(a);

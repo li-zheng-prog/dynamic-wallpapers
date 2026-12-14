@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-12-14
+
+### Changed
+- **Windows 10 Window Material row**: Disabled interaction and grayed out the entire **Window Material** row (label and segmented control) on Windows 10 (`RtlGetVersion` build `< 22000`, plus `--win10` test flag) in `src/ui_settings_page.cpp` and `src/ui_kit/pixel_draw.cpp`.
+- **Theme card delete button**: Updated the theme card hover delete button (`src/ui_themes_page.cpp`) and context menu delete item to use `Icon::TrashOutline` with `errorContainer` / `onErrorContainer` styling, matching the delete confirmation dialog (`src/ui_dialogs.cpp`).
+
+### Tests
+- Added `TestWin10DisabledBackdrop` to `tests/m4_tests.cpp` verifying Windows 10 backdrop disabling and command filtering.
+
 ## [3.0.0] - 2026-12-14
 
 ### Added
@@ -72,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **System tray, overrides & CLI**: Background tray operation, silent Windows startup, external wallpaper change confirmation with bounded retries, and CLI flags (`--show`, `--apply`, `--set-theme`, `--add-theme`, `--delete-theme`, `--autostart`, `--self-glass`, `--solid`, `--opaque`, `--simulate-hour`).
 - **Packaging & tests**: Bilingual-ready Win32 installer (`DynamicWallpapersSetup.exe`), standalone portable executable (`DynamicWallpapers-portable.exe`), optional `themes.zip`, and `tests/startup_tests.cpp`.
 
+[3.0.1]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v1.1.2...v2.0.0
 [1.1.2]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v1.1.1...v1.1.2

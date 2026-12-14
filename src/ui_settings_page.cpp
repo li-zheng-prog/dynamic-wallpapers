@@ -881,7 +881,7 @@ void UiApp::layoutSettingsPage(int dpi) {
             settingsHits_.push_back({ID_SETTINGS_THEME_LIGHT, settingsThemeSegItems_[1]});
             settingsHits_.push_back({ID_SETTINGS_THEME_DARK, settingsThemeSegItems_[2]});
         }
-        if (settingsBackdropSegItems_.size() == 3) {
+        if (windowMaterialSupported() && settingsBackdropSegItems_.size() == 3) {
             settingsHits_.push_back({ID_SETTINGS_BACKDROP_SOLID, settingsBackdropSegItems_[0]});
             settingsHits_.push_back({ID_SETTINGS_BACKDROP_MICA, settingsBackdropSegItems_[1]});
             settingsHits_.push_back({ID_SETTINGS_BACKDROP_ACRYLIC, settingsBackdropSegItems_[2]});
@@ -1353,11 +1353,13 @@ void UiApp::paintSettingsPage(HDC dc, int dpi, const RECT& dirty) {
                     -1.0f, -1, static_cast<float>(settingsThemeSegSpring_.pos), settingsThemeSegPrev_, nullptr, hovW);
             }
 
-            // Row 2: Window Material (Solid / Mica / Acrylic)
+            // Row 2: Window Material (Solid / Mica / Acrylic; disabled on Windows 10)
+            const bool bdEnabled = windowMaterialSupported();
             const int rBdY = settingsBackdropSegRect_.top - (rowH - segH) / 2;
             drawRowDivider(rBdY - 1);
             drawRowLabel(rBdY, rowH, settingsBackdropSegRect_.left - px::dpiScale(12, dpi),
-                tr(L"\u7A97\u53E3\u6750\u8D28", L"Window Material"));
+                tr(L"\u7A97\u53E3\u6750\u8D28", L"Window Material"),
+                bdEnabled ? 1.0f : 0.40f);
             {
                 const std::vector<px::SegmentedItem> bdItems = {
                     {tr(L"\u7EAF\u8272", L"Solid"), px::Icon::None},
@@ -1366,21 +1368,24 @@ void UiApp::paintSettingsPage(HDC dc, int dpi, const RECT& dirty) {
                 };
                 int hov = -1, pre = -1;
                 float hovW[3] = {
-                    hoverWeight(ID_SETTINGS_BACKDROP_SOLID),
-                    hoverWeight(ID_SETTINGS_BACKDROP_MICA),
-                    hoverWeight(ID_SETTINGS_BACKDROP_ACRYLIC),
+                    bdEnabled ? hoverWeight(ID_SETTINGS_BACKDROP_SOLID) : 0.0f,
+                    bdEnabled ? hoverWeight(ID_SETTINGS_BACKDROP_MICA) : 0.0f,
+                    bdEnabled ? hoverWeight(ID_SETTINGS_BACKDROP_ACRYLIC) : 0.0f,
                 };
-                if (hoveredId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
-                    hoveredId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
-                    hov = hoveredId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
-                }
-                if (pressedId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
-                    pressedId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
-                    pre = pressedId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
+                if (bdEnabled) {
+                    if (hoveredId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
+                        hoveredId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
+                        hov = hoveredId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
+                    }
+                    if (pressedId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
+                        pressedId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
+                        pre = pressedId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
+                    }
                 }
                 px::drawSegmentedControl(dc, settingsBackdropSegRect_, bdItems,
                     std::clamp(cfg_.backdropMode, 0, 2), hov, pre, pal, uiCaptionFont_, dpi,
-                    -1.0f, -1, static_cast<float>(settingsBackdropSegSpring_.pos), settingsBackdropSegPrev_, nullptr, hovW);
+                    -1.0f, -1, static_cast<float>(settingsBackdropSegSpring_.pos), settingsBackdropSegPrev_,
+                    nullptr, hovW, bdEnabled);
             }
 
             // Row 3: Language
@@ -2147,6 +2152,7 @@ bool UiApp::handleSettingsCommand(UINT id) {
         return true;
     }
     if (id >= ID_SETTINGS_BACKDROP_SOLID && id <= ID_SETTINGS_BACKDROP_ACRYLIC) {
+        if (!windowMaterialSupported()) return true;
         const int nextBd = static_cast<int>(id - ID_SETTINGS_BACKDROP_SOLID);
         if (cfg_.backdropMode != nextBd) {
             settingsBackdropSegPrev_ = std::clamp(static_cast<int>(std::lround(settingsBackdropSegSpring_.pos)), 0, 2);

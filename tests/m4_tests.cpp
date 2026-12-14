@@ -304,11 +304,17 @@ void TestUiShellAndBench(HINSTANCE hInst) {
         Check(std::abs(app.settingsThemeSegPos() - startAppPos) < 0.5,
               "Appearance segmented position does not teleport on click");
 
-        const int targetBd = (app.config().backdropMode == 1) ? 0 : 1;
+        const int origBd = app.config().backdropMode;
+        const int targetBd = (origBd == 1) ? 0 : 1;
         const double startBdPos = app.settingsBackdropSegPos();
         app.triggerCommandForTest(dw::ui_detail::ID_SETTINGS_BACKDROP_SOLID + static_cast<UINT>(targetBd));
-        Check(std::abs(app.settingsBackdropSegPos() - startBdPos) < 0.5,
-              "Backdrop segmented position does not teleport on click");
+        if (app.windowMaterialSupported()) {
+            Check(std::abs(app.settingsBackdropSegPos() - startBdPos) < 0.5,
+                  "Backdrop segmented position does not teleport on click");
+        } else {
+            Check(app.config().backdropMode == origBd,
+                  "Backdrop mode stays unchanged on Windows 10 when disabled");
+        }
 
         const int targetLang = (app.config().language == AppLanguage::English) ? 1 : 2;
         const double startLangPos = app.langSegPos();
@@ -336,8 +342,10 @@ void TestUiShellAndBench(HINSTANCE hInst) {
         Check(sawMidFrame, "Segmented control rendered intermediate smooth animation frames");
         Check(std::abs(app.settingsThemeSegPos() - static_cast<double>(targetApp)) < 0.02,
               "Appearance segmented animation settled cleanly at target");
-        Check(std::abs(app.settingsBackdropSegPos() - static_cast<double>(targetBd)) < 0.02,
-              "Backdrop segmented animation settled cleanly at target");
+        if (app.windowMaterialSupported()) {
+            Check(std::abs(app.settingsBackdropSegPos() - static_cast<double>(targetBd)) < 0.02,
+                  "Backdrop segmented animation settled cleanly at target");
+        }
         Check(std::abs(app.langSegPos() - static_cast<double>(targetLang)) < 0.02,
               "Language segmented animation settled cleanly at target");
 
@@ -499,6 +507,30 @@ void TestRealExecutableSmoke() {
           "DW_FRAME_BENCH=1 emitted frame benchmark report");
 }
 
+void TestWin10DisabledBackdrop(HINSTANCE hInst) {
+    dw::UiLaunchOptions win10Opts{};
+    win10Opts.showOnStart = false;
+    win10Opts.simulateWin10 = true;
+
+    dw::UiApp app(hInst, win10Opts);
+    Check(app.createWindowOnly(SW_HIDE), "Win10 simulated UiApp window created");
+    Check(!app.windowMaterialSupported(), "Window material option disabled on Windows 10");
+    Check(!app.acrylicBackdrop(), "Acrylic/Mica backdrop disabled on Windows 10");
+
+    app.switchPage(dw::UiPage::Settings);
+    PumpMessages(20);
+    if (app.hwnd()) {
+        InvalidateRect(app.hwnd(), nullptr, FALSE);
+        UpdateWindow(app.hwnd());
+    }
+
+    const int beforeBd = app.config().backdropMode;
+    const int altBd = (beforeBd == 0) ? 1 : 0;
+    app.triggerCommandForTest(dw::ui_detail::ID_SETTINGS_BACKDROP_SOLID + static_cast<UINT>(altBd));
+    Check(app.config().backdropMode == beforeBd,
+          "Windows 10 branch ignores backdrop selection commands");
+}
+
 } // namespace
 
 int main() {
@@ -514,6 +546,8 @@ int main() {
         TestDualSlotThumbLoader();
         std::puts("Step 3: TestRealExecutableSmoke");
         TestRealExecutableSmoke();
+        std::puts("Step 4: TestWin10DisabledBackdrop");
+        TestWin10DisabledBackdrop(hInst);
         std::printf("ALL M4 TESTS PASSED (%d checks)\n", g_checks);
         return 0;
     } catch (...) {

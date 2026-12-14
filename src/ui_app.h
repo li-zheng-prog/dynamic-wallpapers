@@ -41,6 +41,7 @@ struct UiLaunchOptions {
     bool forceSolidBackdrop = false;   // --solid, --opaque, --no-acrylic
     bool forceMicaBackdrop = false;    // --mica
     bool forceAcrylicBackdrop = false; // --acrylic
+    bool simulateWin10 = false;        // --win10 (test/override: force Windows 10 behavior)
     int simulateHour = -1;             // --simulate-hour=N
     int forcedHoverCard = -1;          // --hover-card=N
     std::wstring addThemeUiFolder;     // --add-theme-ui=<folder>
@@ -219,6 +220,7 @@ public:
     HWND toastHwnd() const { return toast_; }
     bool inSizeMove() const { return inSizeMove_; }
     bool acrylicBackdrop() const { return acrylicBackdrop_; }
+    bool windowMaterialSupported() const;
     UiPage activePage() const { return activePage_; }
     const Config& config() const { return cfg_; }
     const MaterialPalette& palette() const { return palette_; }

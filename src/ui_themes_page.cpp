@@ -457,19 +457,24 @@ void UiApp::paintThemesPage(HDC dc, int dpi, const RECT& dirty) {
                             : RGB(255, 255, 255);
                         COLORREF btnFg = pal.onSurface;
                         if (danger && sT > 0.01f) {
-                            btnBg = blendColor(btnBg, pal.danger, sT);
-                            btnFg = blendColor(btnFg, pal.onDanger, sT);
+                            btnBg = blendColor(btnBg, pal.errorContainer, sT);
+                            btnFg = blendColor(btnFg, pal.onErrorContainer, sT);
                         } else if (sT > 0.01f) {
                             btnBg = blendColor(btnBg, pal.primary, std::max(0.14f * hT, 0.24f * pT));
                         }
+                        const COLORREF btnRim = (danger && sT > 0.01f)
+                            ? blendColor(pal.outlineVariant, pal.errorContainer, sT)
+                            : pal.outlineVariant;
                         const BYTE fillA = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(232.0f * hovSmooth)), 0, 255));
                         const BYTE rimA = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(150.0f * hovSmooth)), 0, 255));
                         const BYTE icoA = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(255.0f * hovSmooth)), 0, 255));
-                        px::fillStrokeRoundRectAlpha(dc, r, actR, btnBg, fillA, pal.outlineVariant, rimA, 1.0f);
-                        px::drawIcon(dc, centeredSquareRect(r, px::dpiScale(13, dpi)), icon, btnFg, 1.7f, icoA);
+                        px::fillStrokeRoundRectAlpha(dc, r, actR, btnBg, fillA, btnRim, rimA, 1.0f);
+                        const int icoSz = px::dpiScale(danger ? 14 : 13, dpi);
+                        const float icoStroke = danger ? 1.6f : 1.7f;
+                        px::drawIcon(dc, centeredSquareRect(r, icoSz), icon, btnFg, icoStroke, icoA);
                     };
                     drawActBtn(cl.renameBtnRect, static_cast<UINT>(ID_CARD_RENAME_BASE + idx), px::Icon::Edit, false);
-                    drawActBtn(cl.deleteBtnRect, static_cast<UINT>(ID_CARD_DELETE_BASE + idx), px::Icon::Trash, true);
+                    drawActBtn(cl.deleteBtnRect, static_cast<UINT>(ID_CARD_DELETE_BASE + idx), px::Icon::TrashOutline, true);
                 }
 
                 // Card footer text
@@ -982,7 +987,7 @@ void UiApp::showCardContextMenu(int themeIdx, int screenX, int screenY) {
         {ID_CTX_RENAME, tr(L"\u91CD\u547D\u540D", L"Rename"), {}, true, px::Icon::Edit},
         {ID_CTX_OPEN_FOLDER, tr(L"\u6253\u5F00\u6240\u5728\u6587\u4EF6\u5939", L"Open Folder"), {}, true, px::Icon::FolderOpen},
         {0, {}, {}, false, px::Icon::None},
-        {ID_CTX_DELETE, tr(L"\u79FB\u81F3\u56DE\u6536\u7AD9", L"Move to Bin"), {}, true, px::Icon::Trash},
+        {ID_CTX_DELETE, tr(L"\u79FB\u81F3\u56DE\u6536\u7AD9", L"Move to Bin"), {}, true, px::Icon::TrashOutline},
     };
     const UINT cmd = showPixelMenu(window_, instance_, palette_, screenX, screenY, items);
     if (cmd == ID_CTX_APPLY) selectTheme(themeIdx);

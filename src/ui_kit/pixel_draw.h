@@ -262,7 +262,8 @@ std::vector<RECT> computeWeightedSegmentRects(const RECT& bounds, const std::vec
 void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<SegmentedItem>& items,
     int activeIndex, int hoveredIndex, int pressedIndex, const MaterialPalette& p, HFONT font, int dpi,
     float cornerRadius = -1.0f, int insetPad = -1, float activePos = -1.0f, int prevActiveIndex = -1,
-    const std::vector<int>* segmentWeights = nullptr, const float* hoverWeights = nullptr);
+    const std::vector<int>* segmentWeights = nullptr, const float* hoverWeights = nullptr,
+    bool enabled = true);
 
 void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bottomLeft, COLORREF bottomRight,
     bool selected, bool hovered, const MaterialPalette& p, int dpi,
