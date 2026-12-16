@@ -28,13 +28,9 @@ Dynamic Wallpapers automatically switches between light and dark desktop wallpap
 
 ## Previews
 
-<!-- TODO: Add UI screenshots (e.g., docs/preview-themes.png, docs/preview-settings.png) when captured. -->
-
-### Bundled Theme Example — *Big Sur Graphic*
-
-| Daytime (Light) | Nighttime (Dark) |
+| Light Mode | Dark Mode |
 | :---: | :---: |
-| <img src="themes/Big%20Sur%20Graphic/Big%20Sur%20Graphic_1.jpg" alt="Big Sur Graphic daytime wallpaper" width="420" /> | <img src="themes/Big%20Sur%20Graphic/Big%20Sur%20Graphic_2.jpg" alt="Big Sur Graphic nighttime wallpaper" width="420" /> |
+| <img src="screenshot/01.png" alt="Dynamic Wallpapers Light Mode UI" width="420" /> | <img src="screenshot/02.png" alt="Dynamic Wallpapers Dark Mode UI" width="420" /> |
 
 ## Features
 
