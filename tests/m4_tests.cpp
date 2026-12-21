@@ -208,6 +208,8 @@ void TestUiShellAndBench(HINSTANCE hInst) {
 
     const RECT topRc = app.topBarRect();
     const RECT minRc = app.winMinRect();
+    Check((topRc.bottom - topRc.top) == dw::px::dpiScale(32, dpi),
+          "Top bar height matches 32dp");
     Check(minRc.bottom == topRc.bottom &&
           maxRc.bottom == topRc.bottom &&
           app.winCloseRect().bottom == topRc.bottom,

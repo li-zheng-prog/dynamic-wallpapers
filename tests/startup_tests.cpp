@@ -732,6 +732,50 @@ void TestDaemonDelayedAndExternalWallpaper(const std::wstring& tmpDir) {
     Check(g_daemon.cfg.theme.equals(L"Test") && g_lastImage == dayImg,
           "ReloadConfigAndApply reloads disk config and applies Test theme");
 
+    // Regression: switching themes after sitting idle in system tray (recentTargets expired / fastHit startup).
+    // Current desktop wallpaper is still from previous theme ("Test": dayImg), NOT in recentTargets.
+    g_daemon.wallpaper.recentTargets.clear();
+    g_daemon.wallpaper.observed.clear();
+    g_wallpaper = {{L"monitor-a", dayImg}, {L"monitor-b", dayImg}};
+    g_currentWallpaperReg = dayImg;
+    g_diskConfig.theme = L"New";
+    g_diskConfig.noTheme = false;
+    ClearThemeCache(g_diskConfig);
+    Check(SendMessageW(g_daemon.hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&reloadCds)) == dw::kIpcAck,
+          "idle-tray ReloadConfigAndApply theme switch returns kIpcAck");
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.cfg.noTheme && g_daemon.cfg.theme.equals(L"New") && g_lastImage == newDayImg,
+          "idle-tray ReloadConfigAndApply switches from previous theme wallpaper without false external block");
+
+    // Regression: SetTheme from UI after idle tray period also switches immediately, even with external wallpaper.
+    g_daemon.wallpaper.recentTargets.clear();
+    g_wallpaper = {{L"monitor-a", L"C:\\user-custom.jpg"}, {L"monitor-b", L"C:\\user-custom.jpg"}};
+    g_currentWallpaperReg = L"C:\\user-custom.jpg";
+    const auto setTestBytes = dw::EncodeIpcPayload(L"Test");
+    COPYDATASTRUCT setTestCds{};
+    setTestCds.dwData = dw::PackIpcCopyDataTag(dw::IpcCmd::SetTheme);
+    setTestCds.cbData = static_cast<DWORD>(setTestBytes.size());
+    setTestCds.lpData = const_cast<uint8_t*>(setTestBytes.data());
+    Check(SendMessageW(g_daemon.hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&setTestCds)) == dw::kIpcAck,
+          "idle-tray SetTheme returns kIpcAck");
+    WaitForDaemonApplyDone();
+    Check(!g_daemon.cfg.noTheme && g_daemon.cfg.theme.equals(L"Test") && g_lastImage == dayImg,
+          "idle-tray SetTheme applies selected theme even when desktop holds another wallpaper");
+
+    // Non-theme config reload must still respect external wallpaper protection.
+    g_daemon.wallpaper.recentTargets.clear();
+    g_wallpaper = {{L"monitor-a", L"C:\\external-keep.jpg"}, {L"monitor-b", L"C:\\external-keep.jpg"}};
+    g_currentWallpaperReg = L"C:\\external-keep.jpg";
+    g_diskConfig.theme = L"Test";
+    g_diskConfig.noTheme = false;
+    g_diskConfig.appearance = 2;
+    const int callsBeforeNonThemeReload = g_applyCalls;
+    Check(SendMessageW(g_daemon.hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&reloadCds)) == dw::kIpcAck,
+          "non-theme ReloadConfigAndApply returns kIpcAck");
+    WaitForDaemonApplyDone();
+    Check(g_applyCalls == callsBeforeNonThemeReload,
+          "non-theme ReloadConfigAndApply does not overwrite external wallpaper");
+
     DeleteFileW(dayImg.c_str());
     DeleteFileW(nightImg.c_str());
     DeleteFileW(newDayImg.c_str());

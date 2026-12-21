@@ -115,8 +115,8 @@ inline constexpr DWORD kDwmBackdropTransientWindow = 3;
 inline constexpr COLORREF kDwmColorDefault = 0xFFFFFFFFu;
 
 // Layout tokens (96 DPI dp)
-inline constexpr int kTopBarHeightDp = 44;
-inline constexpr int kTopBarCompactHeightDp = 40;
+inline constexpr int kTopBarHeightDp = 32;
+inline constexpr int kTopBarCompactHeightDp = 32;
 inline constexpr int kPanelGapDp = 12;
 inline constexpr int kCompactPanelGapDp = 8;
 inline constexpr int kWorkspaceMaxWidthDp = 1060;

@@ -802,7 +802,7 @@ void UiApp::selectTheme(int idx) {
     syncThemeCardSelectFade(false);
     ensureUiStateAnimTimer(true);
 
-    if (!dw::SendIpcToDaemon(dw::IpcCmd::ReloadConfigAndApply, L"", 800)) {
+    if (!dw::SendIpcToDaemon(dw::IpcCmd::SetTheme, info.name, 800)) {
         const std::wstring& targetImg = (currentStage() == 1) ? info.nightImage : info.dayImage;
         if (!targetImg.empty()) {
             ApplyWallpaper(targetImg, cfg_.wallpaperStyle);

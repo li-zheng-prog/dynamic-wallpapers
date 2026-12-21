@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(DynamicWallpapers VERSION 3.0.2 LANGUAGES CXX RC)
+project(DynamicWallpapers VERSION 3.0.3 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Dynamic Wallpapers requires an x64 Windows toolchain.")

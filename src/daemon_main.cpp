@@ -1537,6 +1537,11 @@ void ApplyCurrent(bool force, bool explicitRequest, bool syncMode) {
 }
 
 void ReloadConfigFromDisk(bool applyImmediately, bool explicitSelection) {
+    const DwStr prevTheme = g_daemon.cfg.theme;
+    const bool prevNoTheme = g_daemon.cfg.noTheme;
+    const DwStr prevDayImg = g_daemon.activeDayImg;
+    const DwStr prevNightImg = g_daemon.activeNightImg;
+
     DaemonLoadConfig(g_daemon.cfg);
     RefreshDaemonLanguage();
     g_daemon.activeDayImg.clear();
@@ -1548,7 +1553,15 @@ void ReloadConfigFromDisk(bool applyImmediately, bool explicitSelection) {
     }
     RearmScheduler();
     if (applyImmediately) {
-        ApplyCurrent(true, explicitSelection);
+        const bool themeChanged =
+            !g_daemon.cfg.noTheme &&
+            (prevNoTheme ||
+             !prevTheme.equals(g_daemon.cfg.theme) ||
+             (!prevDayImg.empty() && !g_daemon.activeDayImg.empty() &&
+              !SameWallpaperPath(prevDayImg.c_str(), g_daemon.activeDayImg.c_str())) ||
+             (!prevNightImg.empty() && !g_daemon.activeNightImg.empty() &&
+              !SameWallpaperPath(prevNightImg.c_str(), g_daemon.activeNightImg.c_str())));
+        ApplyCurrent(true, explicitSelection || themeChanged);
     }
     // P3: If user enabled zero-resident scheduled mode, exit background daemon cleanly (0 MB).
     if (g_daemon.cfg.zeroResident && g_daemon.cfg.autoSwitch && g_daemon.cfg.switchMode == 0 && g_daemon.hwnd) {
@@ -1670,9 +1683,12 @@ void ProcessQueuedIpc() {
             if (!msg.payload.empty()) {
                 DaemonLoadConfig(g_daemon.cfg);
                 RefreshDaemonLanguage();
+                const bool cacheMatches = g_daemon.cfg.cachedThemeName.equals(msg.payload);
                 g_daemon.cfg.theme = msg.payload;
                 g_daemon.cfg.noTheme = false;
-                ClearThemeCache(g_daemon.cfg);
+                if (!cacheMatches) {
+                    ClearThemeCache(g_daemon.cfg);
+                }
                 g_daemon.activeDayImg.clear();
                 g_daemon.activeNightImg.clear();
                 ResolveActiveThemePair(true, g_daemon.activeDayImg, g_daemon.activeNightImg);
@@ -2527,6 +2543,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         ReleaseDaemonMutex();
         return 1;
     }
+    ChangeWindowMessageFilterEx(g_daemon.hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     QueryPerformanceCounter(&tWindow);
     LogBootTrace("window_created");
 

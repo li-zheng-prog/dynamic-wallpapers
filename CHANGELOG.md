@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.3] - 2026-12-21
+
+### Fixed
+- **Theme switching after reopening from system tray**: Updated `UiApp::selectTheme` to send explicit `IpcCmd::SetTheme` commands to the daemon (`src/ui_themes_page.cpp`) and updated `ReloadConfigFromDisk` to treat theme/path changes as explicit selections (`src/daemon_main.cpp`), preventing the daemon from misclassifying the previous theme's wallpaper as an external change after the 5-second settle window expires or after fast-hit startup. Also allowed `WM_COPYDATA` through UIPI on the daemon window.
+
+### Changed
+- **Compact 32dp title bar**: Reduced the main window custom title bar height from `44dp` / `40dp` to `32dp` (scaled by system DPI, matching Windows 11 native caption bars) with synchronized window control button height (`src/ui_internal.h`, `tests/m4_tests.cpp`).
+
+### Tests
+- Added idle-tray theme switching regression coverage (`SetTheme` and `ReloadConfigAndApply`) and non-theme external wallpaper protection checks in `tests/startup_tests.cpp`, plus a `32dp` title bar height assertion in `tests/m4_tests.cpp`.
+
 ## [3.0.2] - 2026-12-21
 
 ### Changed
@@ -91,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **System tray, overrides & CLI**: Background tray operation, silent Windows startup, external wallpaper change confirmation with bounded retries, and CLI flags (`--show`, `--apply`, `--set-theme`, `--add-theme`, `--delete-theme`, `--autostart`, `--self-glass`, `--solid`, `--opaque`, `--simulate-hour`).
 - **Packaging & tests**: Bilingual-ready Win32 installer (`DynamicWallpapersSetup.exe`), standalone portable executable (`DynamicWallpapers-portable.exe`), optional `themes.zip`, and `tests/startup_tests.cpp`.
 
+[3.0.3]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v3.0.2...v3.0.3
 [3.0.2]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v2.0.0...v3.0.0
