@@ -107,6 +107,7 @@ inline constexpr DWORD kDwmBorderColor = 34;
 inline constexpr DWORD kDwmCaptionColor = 35;
 inline constexpr DWORD kDwmTextColor = 36;
 inline constexpr DWORD kDwmSystemBackdropType = 38;
+inline constexpr DWORD kDwmMicaEffect = 1029;
 inline constexpr DWORD kDwmCornerRound = 2;
 inline constexpr DWORD kDwmBackdropNone = 1;
 inline constexpr DWORD kDwmBackdropMainWindow = 2;

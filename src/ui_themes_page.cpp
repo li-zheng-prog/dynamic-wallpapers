@@ -73,25 +73,9 @@ std::unique_ptr<ThumbImage> ThumbImage::fromResult(ThumbResult&& result) {
 // ---------------------------------------------------------------------------
 // Top Bar Rendering
 // ---------------------------------------------------------------------------
-void UiApp::paintTopBar(HDC dc, int dpi) {
-    const MaterialPalette& pal = renderPalette_;
-    // Logo (20 dp continuous squircle)
-    if (logoRect_.right > logoRect_.left && logoRect_.bottom > logoRect_.top) {
-        const float logoR = px::dpiScaleF(5.0f, dpi);
-        if (logoBitmap_) {
-            px::drawBitmapCover(dc, logoBitmap_.get(), logoRect_, logoR, inSizeMove_, 255);
-        } else {
-            px::fillRoundRect(dc, logoRect_, logoR, pal.primaryContainer);
-            px::drawIcon(dc, centeredSquareRect(logoRect_, px::dpiScale(13, dpi)),
-                px::Icon::Wallpaper, pal.onPrimaryContainer, 1.6f);
-        }
-    }
-
-    // Application Title
-    if (titleRect_.right > titleRect_.left) {
-        px::drawText(dc, titleRect_, L"Dynamic Wallpapers", pal.onSurface, uiSmallFont_,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
+void UiApp::paintTopBar(HDC, int) {
+    // Intentionally blank: custom top bar keeps only the draggable region and
+    // right-aligned window controls (painted by paintWindowControls).
 }
 
 // ---------------------------------------------------------------------------

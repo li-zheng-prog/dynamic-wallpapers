@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.2] - 2026-12-21
+
+### Changed
+- **Minimal title bar**: Removed the top-left app icon and `"Dynamic Wallpapers"` title text from the main window's custom title bar while keeping the draggable area and window controls (`src/ui_app.cpp`, `src/ui_themes_page.cpp`).
+- **Windows 10 Settings**: Completely hid the **Window Material** row in **Settings → Appearance & Personalization** on Windows 10 (`RtlGetVersion` build `< 22000` / `--win10`), forcing a clean solid window background while preserving existing `BackdropMode` config compatibility (`src/ui_settings_page.cpp`, `src/ui_app.cpp`).
+- **Single-file portable launcher**: Updated `DynamicWallpapers-portable.exe` to unpack runtime binaries into `%LOCALAPPDATA%\Dynamic Wallpapers\portable\` and share `%APPDATA%\Dynamic Wallpapers` configuration/themes with the installed app (still honoring explicit `DW_PORTABLE_DIR` overrides) (`setup/portable_launcher.cpp`).
+
+### Fixed
+- **Windows 11 Mica backdrop**: Extended the DWM client frame before setting `DWMWA_SYSTEMBACKDROP_TYPE`, added `DWMWA_MICA_EFFECT` (`1029`) fallback for Windows 11 21H2 (`Build 22000–22620`), reset cached offscreen buffers and refreshed frame state (`SWP_FRAMECHANGED` + active `WM_NCACTIVATE` sync + `WM_DWMCOMPOSITIONCHANGED`) so Mica activates reliably on launch, focus, and runtime switches (`src/ui_app.cpp`, `src/ui_internal.h`).
+
 ## [3.0.1] - 2026-12-14
 
 ### Changed
@@ -81,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **System tray, overrides & CLI**: Background tray operation, silent Windows startup, external wallpaper change confirmation with bounded retries, and CLI flags (`--show`, `--apply`, `--set-theme`, `--add-theme`, `--delete-theme`, `--autostart`, `--self-glass`, `--solid`, `--opaque`, `--simulate-hour`).
 - **Packaging & tests**: Bilingual-ready Win32 installer (`DynamicWallpapersSetup.exe`), standalone portable executable (`DynamicWallpapers-portable.exe`), optional `themes.zip`, and `tests/startup_tests.cpp`.
 
+[3.0.2]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/li-zheng-prog/dynamic-wallpapers/compare/v1.1.2...v2.0.0

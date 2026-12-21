@@ -2272,7 +2272,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
                    a.startsWith(L"--hover-card=") ||
                    a.equals(L"--solid") || a.equals(L"--opaque") ||
                    a.equals(L"--self-glass") || a.equals(L"--no-acrylic") ||
-                   a.equals(L"--acrylic") || a.equals(L"--mica")) {
+                   a.equals(L"--acrylic") || a.equals(L"--mica") ||
+                   a.equals(L"--win10")) {
             AppendUiArg(g_daemon.uiLaunchArgs, a);
         }
     }

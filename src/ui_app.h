@@ -260,6 +260,9 @@ public:
     RECT winMaxRect() const { return winMaxRect_; }
     RECT winCloseRect() const { return winCloseRect_; }
     RECT topBarRect() const { return topBarRect_; }
+    RECT logoRect() const { return logoRect_; }
+    RECT titleRect() const { return titleRect_; }
+    RECT settingsBackdropSegRect() const { return settingsBackdropSegRect_; }
     RECT workspaceCardRect() const { return workspaceCardRect_; }
     int cardsTop() const { return cardsTop_; }
     RECT railCurCardRect() const { return railCurCardRect_; }
@@ -322,6 +325,7 @@ private:
     int selectedThemeIdx_ = -1;
 
     bool acrylicBackdrop_ = false;
+    bool micaLegacyApplied_ = false;
     bool dwmApplied_ = false;
     bool appliedDwmDark_ = false;
     int appliedDwmBackdrop_ = -1;

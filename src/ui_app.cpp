@@ -284,11 +284,14 @@ void UiApp::applyDwmAttributes(bool force) {
     if (options_.forceSolidBackdrop) mode = 0;
     else if (options_.forceMicaBackdrop) mode = 1;
     else if (options_.forceAcrylicBackdrop) mode = 2;
-    if (options_.simulateWin10) mode = 0;
+    if (!windowMaterialSupported()) mode = 0;
 
     if (!force && dwmApplied_ && appliedDwmDark_ == palette_.dark && appliedDwmBackdrop_ == mode) {
         return;
     }
+
+    const bool prevAcrylic = acrylicBackdrop_;
+    const int prevBackdrop = appliedDwmBackdrop_;
 
     WTA_OPTIONS wta{};
     wta.dwFlags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
@@ -299,7 +302,7 @@ void UiApp::applyDwmAttributes(bool force) {
     DwmSetWindowAttribute(window_, kDwmUseImmersiveDarkMode, &useDark, sizeof(useDark));
 
     const DWORD corner = kDwmCornerRound;
-    const HRESULT cornerHr = options_.simulateWin10
+    const HRESULT cornerHr = !windowMaterialSupported()
         ? E_NOTIMPL
         : DwmSetWindowAttribute(window_, kDwmWindowCornerPreference, &corner, sizeof(corner));
 
@@ -307,29 +310,70 @@ void UiApp::applyDwmAttributes(bool force) {
     appliedDwmDark_ = palette_.dark;
     appliedDwmBackdrop_ = mode;
 
-    if (options_.simulateWin10 || FAILED(cornerHr) || mode == 0) {
+    auto resetLegacyMica = [&]() {
+        if (micaLegacyApplied_) {
+            const BOOL disableMica = FALSE;
+            DwmSetWindowAttribute(window_, kDwmMicaEffect, &disableMica, sizeof(disableMica));
+            micaLegacyApplied_ = false;
+        }
+    };
+
+    if (!windowMaterialSupported() || FAILED(cornerHr) || mode == 0) {
         if (SUCCEEDED(cornerHr)) {
             const DWORD noneBackdrop = kDwmBackdropNone;
             DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &noneBackdrop, sizeof(noneBackdrop));
         }
+        resetLegacyMica();
         acrylicBackdrop_ = false;
         const MARGINS margins{0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(window_, &margins);
-        return;
-    }
+    } else {
+        // Extend the DWM frame across the full client area before applying the system backdrop
+        // so Mica and Acrylic compose cleanly on both initial show and runtime mode switches.
+        const MARGINS fullMargins{-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(window_, &fullMargins);
 
-    const DWORD backdrop = (mode == 1) ? kDwmBackdropMainWindow : kDwmBackdropTransientWindow;
-    const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
-    acrylicBackdrop_ = SUCCEEDED(backdropHr);
-    if (acrylicBackdrop_) {
         const COLORREF defColor = kDwmColorDefault;
         DwmSetWindowAttribute(window_, kDwmCaptionColor, &defColor, sizeof(defColor));
         DwmSetWindowAttribute(window_, kDwmTextColor, &defColor, sizeof(defColor));
-        const MARGINS margins{-1, -1, -1, -1};
-        DwmExtendFrameIntoClientArea(window_, &margins);
-    } else {
-        const MARGINS margins{0, 0, 1, 0};
-        DwmExtendFrameIntoClientArea(window_, &margins);
+
+        const DWORD backdrop = (mode == 1) ? kDwmBackdropMainWindow : kDwmBackdropTransientWindow;
+        HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+        if (SUCCEEDED(backdropHr)) {
+            resetLegacyMica();
+            acrylicBackdrop_ = true;
+        } else if (mode == 1) {
+            // Windows 11 21H2 (Build 22000..22620) does not implement DWMWA_SYSTEMBACKDROP_TYPE (38);
+            // fall back to DWMWA_MICA_EFFECT (1029) so Mica still renders instead of solid fallback.
+            const BOOL enableMica = TRUE;
+            const HRESULT legacyHr = DwmSetWindowAttribute(window_, kDwmMicaEffect, &enableMica, sizeof(enableMica));
+            micaLegacyApplied_ = SUCCEEDED(legacyHr);
+            acrylicBackdrop_ = micaLegacyApplied_;
+        } else {
+            resetLegacyMica();
+            acrylicBackdrop_ = false;
+        }
+
+        if (!acrylicBackdrop_) {
+            const MARGINS margins{0, 0, 1, 0};
+            DwmExtendFrameIntoClientArea(window_, &margins);
+        }
+    }
+
+    const bool backdropChanged = (prevAcrylic != acrylicBackdrop_) || (prevBackdrop != appliedDwmBackdrop_);
+    if (backdropChanged) {
+        mainBuffer_.reset();
+        pageThemesSnap_.reset();
+        pageSettingsSnap_.reset();
+        pageSnapsValid_ = false;
+        settingsRootSnap_.reset();
+        settingsSubSnap_.reset();
+        settingsSnapsValid_ = false;
+        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (acrylicBackdrop_ && IsWindowVisible(window_) && !IsIconic(window_) && windowActive_) {
+        DefWindowProcW(window_, WM_NCACTIVATE, TRUE, 0);
     }
 }
 
@@ -697,7 +741,6 @@ bool UiApp::createWindowOnly(int showCmd) {
 
     const UINT sysDpi = std::max<UINT>(96, GetDpiForSystem());
     loadAppIcons(sysDpi);
-    loadLogoBitmap();
     registerWindowClasses();
 
     int initX = 0, initY = 0, initW = 0, initH = 0;
@@ -748,6 +791,9 @@ bool UiApp::createWindowOnly(int showCmd) {
     }
     if (options_.showOnStart) {
         ShowWindow(window_, effectiveShow);
+        if (acrylicBackdrop_ && GetForegroundWindow() == window_) {
+            DefWindowProcW(window_, WM_NCACTIVATE, TRUE, 0);
+        }
         UpdateWindow(window_);
         if (IsWindowVisible(window_) && !IsIconic(window_)) {
             repositionRailOverlay();
@@ -1023,22 +1069,9 @@ void UiApp::layoutTopBar(int W, int dpi) {
     winMaxRect_ = RECT{winCloseRect_.left - btnW, 0, winCloseRect_.left, th};
     winMinRect_ = RECT{winMaxRect_.left - btnW, 0, winMaxRect_.left, th};
 
-    const int leftPad = std::max(workLeft_, px::dpiScale(14, dpi));
-    const int logoSz = px::dpiScale(20, dpi);
-    const int logoY = (th - logoSz) / 2;
-    logoRect_ = RECT{leftPad, logoY, leftPad + logoSz, logoY + logoSz};
-
-    int titleW = px::dpiScale(135, dpi);
-    if (window_) {
-        if (HDC tdc = GetDC(window_)) {
-            titleW = px::measureTextWidth(tdc, L"Dynamic Wallpapers", uiSmallFont_);
-            ReleaseDC(window_, tdc);
-        }
-    }
-    const int titleX = logoRect_.right + px::dpiScale(10, dpi);
-    const int maxRight = static_cast<int>(winMinRect_.left) - px::dpiScale(14, dpi);
-    const int titleRight = std::min(maxRight, titleX + titleW);
-    titleRect_ = RECT{titleX, 0, std::max(titleX, titleRight), th};
+    // Hide the left title-bar icon and app title while preserving the draggable top bar.
+    logoRect_ = RECT{0, 0, 0, 0};
+    titleRect_ = RECT{0, 0, 0, 0};
 }
 
 void UiApp::paintWindowBackdrop(HDC dc, const RECT& rect) {
@@ -2276,6 +2309,9 @@ void UiApp::handleIpcCommand(const IpcMessage& msg) {
             if (IsIconic(window_)) ShowWindow(window_, SW_RESTORE);
             else if (!IsWindowVisible(window_)) ShowWindow(window_, SW_SHOW);
             SetForegroundWindow(window_);
+            if (acrylicBackdrop_) {
+                DefWindowProcW(window_, WM_NCACTIVATE, TRUE, 0);
+            }
             repositionRailOverlay();
             if (!msg.payload.empty()) {
                 UiLaunchOptions extra = options_;
@@ -2537,6 +2573,8 @@ LRESULT UiApp::handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             winBtnHoverFade_.setActiveId(0);
             winBtnPressFade_.setActiveId(0);
             ensureUiStateAnimTimer();
+        } else if (acrylicBackdrop_) {
+            DefWindowProcW(hwnd, WM_NCACTIVATE, TRUE, 0);
         }
         invalidateTopBar();
         return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -3009,6 +3047,11 @@ LRESULT UiApp::handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     case WM_SETTINGCHANGE:
         refreshClientAreaAnimationsCache();
         refreshThemeAndPalette(true);
+        return 0;
+
+    case WM_DWMCOMPOSITIONCHANGED:
+        applyDwmAttributes(true);
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:

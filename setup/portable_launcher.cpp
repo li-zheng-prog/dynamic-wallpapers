@@ -4,10 +4,11 @@
 //
 // Embeds DynamicWallpapers.exe, DynamicWallpapersUI.exe, shell icon, and
 // bundled themes as RCDATA (manifest ID 2000). On first run (or version update)
-// it extracts runtime files into a clean sibling directory
-// `<PortableExeDir>\DynamicWallpapers-data\` with `bin\portable.mode` (".."),
-// sets DW_PORTABLE_DIR, and forwards execution to `bin\DynamicWallpapers.exe`
-// with zero AppData/Registry writes and 0 MB launcher residency.
+// it extracts runtime files into `%LOCALAPPDATA%\Dynamic Wallpapers\portable\`
+// (so the portable EXE works even from read-only folders and shares `%APPDATA%`
+// config & themes with the installed app) and forwards execution to
+// `DynamicWallpapers.exe` with 0 MB launcher residency. If `DW_PORTABLE_DIR` is
+// explicitly set, it extracts into `<DW_PORTABLE_DIR>\bin\` with `portable.mode`.
 // ============================================================================
 #include "daemon_win32.h"
 #include "resource.h"
@@ -236,20 +237,38 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     DwStr selfExe = ExePath();
     DwStr selfDir = ExeDir();
 
-    // Respect explicit DW_PORTABLE_DIR override (used by tests or power users);
-    // otherwise store everything in `<PortableExeDir>\DynamicWallpapers-data`.
+    // Respect explicit DW_PORTABLE_DIR override (isolated portable directory for tests/power users);
+    // otherwise unpack runtime binaries into `%LOCALAPPDATA%\Dynamic Wallpapers\portable`
+    // and share `%APPDATA%\Dynamic Wallpapers` config/themes with the installed app.
     DwStr dataDir;
+    DwStr binDir;
+    bool isolatedPortable = false;
     {
         wchar_t envBuf[MAX_PATH * 2] = {};
         DWORD n = GetEnvironmentVariableW(L"DW_PORTABLE_DIR", envBuf, MAX_PATH * 2);
         if (n > 0 && n < MAX_PATH * 2) {
+            isolatedPortable = true;
             dataDir = NormalizeDirPath(DwStr(envBuf, n));
+            binDir = JoinPath(dataDir.c_str(), kBinFolderName);
         } else {
-            dataDir = NormalizeDirPath(JoinPath(selfDir.c_str(), kDataFolderName));
+            DwStr baseRoot;
+            DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH * 2);
+            if (ln > 0 && ln < MAX_PATH * 2) {
+                baseRoot = NormalizeDirPath(DwStr(envBuf, ln));
+                dataDir = NormalizeDirPath(JoinPath(JoinPath(baseRoot.c_str(), L"Dynamic Wallpapers").c_str(), L"portable"));
+            } else {
+                DWORD tn = GetTempPathW(MAX_PATH * 2, envBuf);
+                if (tn > 0 && tn < MAX_PATH * 2) {
+                    baseRoot = NormalizeDirPath(DwStr(envBuf, tn));
+                    dataDir = NormalizeDirPath(JoinPath(baseRoot.c_str(), L"DynamicWallpapers-portable"));
+                } else {
+                    dataDir = NormalizeDirPath(JoinPath(selfDir.c_str(), kDataFolderName));
+                }
+            }
+            binDir = dataDir;
         }
     }
 
-    DwStr binDir = JoinPath(dataDir.c_str(), kBinFolderName);
     DwStr daemonExe = JoinPath(binDir.c_str(), kDaemonExeName);
     DwStr uiExe = JoinPath(binDir.c_str(), kUiExeName);
     DwStr portableMarker = JoinPath(binDir.c_str(), kPortableModeFile);
@@ -260,8 +279,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     const size_t expectedLen = ALen(expectedStamp);
 
     bool needsExtract = true;
+    const bool markerOk = isolatedPortable ? FileExists(portableMarker.c_str()) : !FileExists(portableMarker.c_str());
     if (FileExists(daemonExe.c_str()) && FileExists(uiExe.c_str()) &&
-        FileExists(portableMarker.c_str()) && FileExists(stampPath.c_str())) {
+        markerOk && FileExists(stampPath.c_str())) {
         char curStamp[128] = {};
         size_t curLen = 0;
         if (ReadTextFileAscii(stampPath.c_str(), curStamp, sizeof(curStamp), curLen) &&
@@ -282,15 +302,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         EnsureDir(binDir.c_str());
         EnsureDir(JoinPath(dataDir.c_str(), L"themes").c_str());
 
-        if (!WriteUtf8File(portableMarker.c_str(), "..\r\n", 4)) {
-            const bool zh = WindowsPrefersChinese();
-            MessageBoxW(
-                nullptr,
-                zh ? L"\u65E0\u6CD5\u5728\u5F53\u524D\u76EE\u5F55\u521B\u5EFA\u4FBF\u643A\u6570\u636E\u6587\u4EF6\u5939\u3002\u8BF7\u5C06\u4FBF\u643A\u7248 EXE \u653E\u7F6E\u5728\u53EF\u5199\u76EE\u5F55\u540E\u91CD\u8BD5\u3002"
-                   : L"Cannot create the portable data folder beside this executable. Please place it in a writable folder and try again.",
-                L"Dynamic Wallpapers (Portable)",
-                MB_OK | MB_ICONERROR);
-            return 2;
+        if (isolatedPortable) {
+            if (!WriteUtf8File(portableMarker.c_str(), "..\r\n", 4)) {
+                const bool zh = WindowsPrefersChinese();
+                MessageBoxW(
+                    nullptr,
+                    zh ? L"\u65E0\u6CD5\u5728\u6307\u5B9A\u76EE\u5F55\u521B\u5EFA\u4FBF\u643A\u6570\u636E\u6587\u4EF6\u5939\u3002\u8BF7\u68C0\u67E5\u76EE\u5F55\u5199\u5165\u6743\u9650\u540E\u91CD\u8BD5\u3002"
+                       : L"Cannot create the portable data folder in the target directory. Please check write permissions and try again.",
+                    L"Dynamic Wallpapers (Portable)",
+                    MB_OK | MB_ICONERROR);
+                return 2;
+            }
+        } else if (FileExists(portableMarker.c_str())) {
+            DeleteFileW(portableMarker.c_str());
         }
 
         DwArray<BundleItem> items;
@@ -343,7 +367,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return 0;
     }
 
-    SetEnvironmentVariableW(L"DW_PORTABLE_DIR", dataDir.c_str());
+    if (isolatedPortable) {
+        SetEnvironmentVariableW(L"DW_PORTABLE_DIR", dataDir.c_str());
+    }
     SetEnvironmentVariableW(L"DW_PORTABLE_LAUNCHER", selfExe.c_str());
 
     DwStr childCmd(L"\"");

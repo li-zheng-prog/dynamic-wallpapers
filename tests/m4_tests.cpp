@@ -514,8 +514,10 @@ void TestWin10DisabledBackdrop(HINSTANCE hInst) {
 
     dw::UiApp app(hInst, win10Opts);
     Check(app.createWindowOnly(SW_HIDE), "Win10 simulated UiApp window created");
-    Check(!app.windowMaterialSupported(), "Window material option disabled on Windows 10");
+    Check(!app.windowMaterialSupported(), "Window material option hidden on Windows 10");
     Check(!app.acrylicBackdrop(), "Acrylic/Mica backdrop disabled on Windows 10");
+    Check(app.logoRect().right == app.logoRect().left && app.titleRect().right == app.titleRect().left,
+          "Top bar hides left logo and title text");
 
     app.switchPage(dw::UiPage::Settings);
     PumpMessages(20);
@@ -523,6 +525,9 @@ void TestWin10DisabledBackdrop(HINSTANCE hInst) {
         InvalidateRect(app.hwnd(), nullptr, FALSE);
         UpdateWindow(app.hwnd());
     }
+    const RECT bdRect = app.settingsBackdropSegRect();
+    Check(bdRect.right == bdRect.left && bdRect.bottom == bdRect.top,
+          "Window material control rect is empty (hidden) on Windows 10");
 
     const int beforeBd = app.config().backdropMode;
     const int altBd = (beforeBd == 0) ? 1 : 0;

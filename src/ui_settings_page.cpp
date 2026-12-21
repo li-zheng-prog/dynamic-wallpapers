@@ -809,28 +809,31 @@ void UiApp::layoutSettingsPage(int dpi) {
             colR - cardPad, c2r1Y + (rowH - segH) / 2 + segH};
         settingsThemeSegItems_ = px::computeSegmentRects(settingsThemeSegRect_, 3);
 
-        const int c2r2Y = c2r1Y + rowH + rowGap;
-        settingsBackdropSegRect_ = RECT{colR - cardPad - segW3, c2r2Y + (rowH - segH) / 2,
-            colR - cardPad, c2r2Y + (rowH - segH) / 2 + segH};
-        settingsBackdropSegItems_ = px::computeSegmentRects(settingsBackdropSegRect_, 3);
+        int nextC2Y = c2r1Y + rowH + rowGap;
+        if (windowMaterialSupported()) {
+            settingsBackdropSegRect_ = RECT{colR - cardPad - segW3, nextC2Y + (rowH - segH) / 2,
+                colR - cardPad, nextC2Y + (rowH - segH) / 2 + segH};
+            settingsBackdropSegItems_ = px::computeSegmentRects(settingsBackdropSegRect_, 3);
+            nextC2Y += rowH + rowGap;
+        }
 
-        const int c2r3Y = c2r2Y + rowH + rowGap;
-        settingsLangSegRect_ = RECT{colR - cardPad - segW3, c2r3Y + (rowH - segH) / 2,
-            colR - cardPad, c2r3Y + (rowH - segH) / 2 + segH};
+        const int c2LangY = nextC2Y;
+        settingsLangSegRect_ = RECT{colR - cardPad - segW3, c2LangY + (rowH - segH) / 2,
+            colR - cardPad, c2LangY + (rowH - segH) / 2 + segH};
         settingsLangSegItems_ = px::computeSegmentRects(settingsLangSegRect_, 3);
 
-        const int c2r4Y = c2r3Y + rowH + rowGap;
-        settingsPaletteRowRect_ = RECT{colL + rowInset, c2r4Y, colR - rowInset, c2r4Y + rowH};
+        const int c2PaletteY = c2LangY + rowH + rowGap;
+        settingsPaletteRowRect_ = RECT{colL + rowInset, c2PaletteY, colR - rowInset, c2PaletteY + rowH};
 
-        const int c2r5Y = c2r4Y + rowH + rowGap;
-        settingsFontsRowRect_ = RECT{colL + rowInset, c2r5Y, colR - rowInset, c2r5Y + rowH};
+        const int c2FontsY = c2PaletteY + rowH + rowGap;
+        settingsFontsRowRect_ = RECT{colL + rowInset, c2FontsY, colR - rowInset, c2FontsY + rowH};
 
-        const int c2r6Y = c2r5Y + rowH + rowGap;
-        settingsRailSegRect_ = RECT{colR - cardPad - segW3, c2r6Y + (rowH - segH) / 2,
-            colR - cardPad, c2r6Y + (rowH - segH) / 2 + segH};
+        const int c2RailY = c2FontsY + rowH + rowGap;
+        settingsRailSegRect_ = RECT{colR - cardPad - segW3, c2RailY + (rowH - segH) / 2,
+            colR - cardPad, c2RailY + (rowH - segH) / 2 + segH};
         settingsRailSegItems_ = px::computeSegmentRects(settingsRailSegRect_, 3);
 
-        const int card2H = (c2r6Y - card2Top) + rowH + rowInset;
+        const int card2H = (c2RailY - card2Top) + rowH + rowInset;
         settingsCard2Rect_ = RECT{colL, card2Top, colR, card2Top + card2H};
         y = card2Top + card2H + cardGap;
 
@@ -1353,14 +1356,12 @@ void UiApp::paintSettingsPage(HDC dc, int dpi, const RECT& dirty) {
                     -1.0f, -1, static_cast<float>(settingsThemeSegSpring_.pos), settingsThemeSegPrev_, nullptr, hovW);
             }
 
-            // Row 2: Window Material (Solid / Mica / Acrylic; disabled on Windows 10)
-            const bool bdEnabled = windowMaterialSupported();
-            const int rBdY = settingsBackdropSegRect_.top - (rowH - segH) / 2;
-            drawRowDivider(rBdY - 1);
-            drawRowLabel(rBdY, rowH, settingsBackdropSegRect_.left - px::dpiScale(12, dpi),
-                tr(L"\u7A97\u53E3\u6750\u8D28", L"Window Material"),
-                bdEnabled ? 1.0f : 0.40f);
-            {
+            // Row 2: Window Material (Solid / Mica / Acrylic; hidden on Windows 10)
+            if (windowMaterialSupported() && settingsBackdropSegRect_.right > settingsBackdropSegRect_.left) {
+                const int rBdY = settingsBackdropSegRect_.top - (rowH - segH) / 2;
+                drawRowDivider(rBdY - 1);
+                drawRowLabel(rBdY, rowH, settingsBackdropSegRect_.left - px::dpiScale(12, dpi),
+                    tr(L"\u7A97\u53E3\u6750\u8D28", L"Window Material"));
                 const std::vector<px::SegmentedItem> bdItems = {
                     {tr(L"\u7EAF\u8272", L"Solid"), px::Icon::None},
                     {L"Mica", px::Icon::None},
@@ -1368,24 +1369,22 @@ void UiApp::paintSettingsPage(HDC dc, int dpi, const RECT& dirty) {
                 };
                 int hov = -1, pre = -1;
                 float hovW[3] = {
-                    bdEnabled ? hoverWeight(ID_SETTINGS_BACKDROP_SOLID) : 0.0f,
-                    bdEnabled ? hoverWeight(ID_SETTINGS_BACKDROP_MICA) : 0.0f,
-                    bdEnabled ? hoverWeight(ID_SETTINGS_BACKDROP_ACRYLIC) : 0.0f,
+                    hoverWeight(ID_SETTINGS_BACKDROP_SOLID),
+                    hoverWeight(ID_SETTINGS_BACKDROP_MICA),
+                    hoverWeight(ID_SETTINGS_BACKDROP_ACRYLIC),
                 };
-                if (bdEnabled) {
-                    if (hoveredId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
-                        hoveredId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
-                        hov = hoveredId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
-                    }
-                    if (pressedId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
-                        pressedId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
-                        pre = pressedId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
-                    }
+                if (hoveredId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
+                    hoveredId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
+                    hov = hoveredId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
+                }
+                if (pressedId_ >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) &&
+                    pressedId_ <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
+                    pre = pressedId_ - static_cast<int>(ID_SETTINGS_BACKDROP_SOLID);
                 }
                 px::drawSegmentedControl(dc, settingsBackdropSegRect_, bdItems,
                     std::clamp(cfg_.backdropMode, 0, 2), hov, pre, pal, uiCaptionFont_, dpi,
                     -1.0f, -1, static_cast<float>(settingsBackdropSegSpring_.pos), settingsBackdropSegPrev_,
-                    nullptr, hovW, bdEnabled);
+                    nullptr, hovW, true);
             }
 
             // Row 3: Language
@@ -1893,7 +1892,9 @@ void UiApp::invalidateSettingsItem(int id) {
         return;
     }
     if (id >= static_cast<int>(ID_SETTINGS_BACKDROP_SOLID) && id <= static_cast<int>(ID_SETTINGS_BACKDROP_ACRYLIC)) {
-        InvalidateRect(window_, &settingsBackdropSegRect_, FALSE);
+        if (settingsBackdropSegRect_.right > settingsBackdropSegRect_.left) {
+            InvalidateRect(window_, &settingsBackdropSegRect_, FALSE);
+        }
         return;
     }
     if (id >= static_cast<int>(ID_SETTINGS_LANG_SYS) && id <= static_cast<int>(ID_SETTINGS_LANG_EN)) {
